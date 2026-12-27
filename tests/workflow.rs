@@ -1,0 +1,505 @@
+//! 端到端集成测试：通过公开 API 验证「扫描 → 术语复用 → AI 提示词 → 写回备份 → 资源包导出」主流程，
+//! 以及术语库持久化、SVG 导入、Skills 修改与主题 / 版本 / 平台预设等基础能力。
+
+use caimeng_workshop::ai;
+use caimeng_workshop::db::Database;
+use caimeng_workshop::exporter;
+use caimeng_workshop::model::{
+    AppSettings, ContentKind, NewGlossaryEntry, ProviderKind, TranslationStatus, MC_VERSIONS,
+};
+use caimeng_workshop::prompts::BUILTIN_SKILLS;
+use caimeng_workshop::scanner::{scan_path, ScanOptions};
+use caimeng_workshop::skills::SkillStore;
+use caimeng_workshop::svg_import::import_svg_glossary;
+use caimeng_workshop::themes::{theme_by_id, THEMES};
+use caimeng_workshop::util::mc_pack_format;
+use caimeng_workshop::writer::{execute_writeback, plan_writeback};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+/// 简易临时目录，测试结束时自动清理。
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "caimeng-it-{}-{}-{}",
+            name,
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn make_zip(path: &Path, files: &[(&str, &str)]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let file = File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for (name, content) in files {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn zip_text(path: &Path, entry: &str) -> String {
+    let file = File::open(path).unwrap();
+    let mut archive = ZipArchive::new(file).unwrap();
+    let mut out = String::new();
+    archive
+        .by_name(entry)
+        .unwrap_or_else(|_| panic!("压缩包中缺少 {entry}"))
+        .read_to_string(&mut out)
+        .unwrap();
+    out
+}
+
+#[test]
+fn scans_pack_reuses_glossary_writes_back_with_backup_and_exports_resource_pack() {
+    let tmp = TempDir::new("pack");
+    let root = tmp.path().join("modpack");
+    fs::create_dir_all(&root).unwrap();
+
+    // 现代模组 jar：语言文件在压缩包内，只能导出为资源包
+    make_zip(
+        &root.join("mods/example.jar"),
+        &[
+            (
+                "META-INF/mods.toml",
+                "modLoader=\"javafml\"\n[[mods]]\nmodId=\"example\"\nversion=\"2.0\"\ndisplayName=\"Example Magic\"\n[[dependencies.example]]\nmodId=\"minecraft\"\nversionRange=\"[1.20.1,1.21)\"\n",
+            ),
+            (
+                "assets/example/lang/en_us.json",
+                r#"{"item.example.wand":"Magic Wand","item.example.ore":"Mystic Ore","item.example.id":"example:wand"}"#,
+            ),
+        ],
+    );
+
+    // FTB Quests 任务书：磁盘文件，可写回
+    let quest_path = root.join("config/ftbquests/quests/chapters/start.snbt");
+    let quest_original = "{\n\tid: \"start\"\n\ttitle: \"A New Beginning\"\n\tdescription: [\"Craft a wooden pickaxe.\", \"Then mine stone.\"]\n\ticon: \"minecraft:wooden_pickaxe\"\n}\n";
+    write(&quest_path, quest_original);
+
+    // KubeJS 脚本：磁盘文件，可写回
+    let script_path = root.join("kubejs/server_scripts/welcome.js");
+    let script_original =
+        "PlayerEvents.loggedIn(event => {\n    event.player.tell(\"Welcome to the server!\");\n});\n";
+    write(&script_path, script_original);
+
+    // 光影包 zip
+    make_zip(
+        &root.join("shaderpacks/glow.zip"),
+        &[("shaders/lang/en_us.lang", "option.shadow=Shadow Quality\n")],
+    );
+
+    let mut result = scan_path(&root, &ScanOptions::default()).unwrap();
+    for kind in [
+        ContentKind::Mod,
+        ContentKind::QuestBook,
+        ContentKind::KubeJs,
+        ContentKind::ShaderPack,
+    ] {
+        assert!(result.has_kind(kind), "未识别内容类型 {kind:?}");
+    }
+
+    let quest_pkg = result
+        .packages
+        .iter()
+        .find(|p| p.kind == ContentKind::QuestBook)
+        .unwrap()
+        .clone();
+    assert_eq!(quest_pkg.units.len(), 3);
+    assert!(quest_pkg.units.iter().all(|u| u.is_disk_writable()));
+
+    let script_pkg = result
+        .packages
+        .iter()
+        .find(|p| p.kind == ContentKind::KubeJs)
+        .unwrap()
+        .clone();
+    assert_eq!(script_pkg.units.len(), 1);
+
+    let mod_pkg = result
+        .packages
+        .iter()
+        .find(|p| p.kind == ContentKind::Mod)
+        .unwrap()
+        .clone();
+    assert_eq!(mod_pkg.units.len(), 2);
+    assert!(mod_pkg
+        .units
+        .iter()
+        .all(|u| u.is_archive && u.pack_path.is_some()));
+
+    // 数据目录固定在“程序运行目录”下的 caimeng_data
+    let data_dir = tmp.path().join("caimeng_data");
+    let mut db = Database::open_in(&data_dir).unwrap();
+    assert_eq!(db.path(), data_dir.join("glossary.sqlite3"));
+
+    // SVG 术语表 → SQLite → 翻译前复用列表
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="200">
+        <g data-source="Magic Wand" data-target="魔法法杖" data-category="物品"></g>
+        <g data-source="Mystic Ore" data-target="神秘矿石" data-category="物品"></g>
+        <text data-en="Shadow Quality" data-zh="阴影质量" x="20" y="120"></text>
+    </svg>"#;
+    let svg_result = import_svg_glossary(svg, "terms.svg").unwrap();
+    assert_eq!(svg_result.entries.len(), 3);
+    assert_eq!(db.import_glossary(&svg_result.entries).unwrap(), 3);
+
+    let reuse = db.glossary_for_reuse().unwrap();
+    assert_eq!(reuse.len(), 3);
+    assert!(reuse
+        .iter()
+        .any(|e| e.source == "Magic Wand" && e.target == "魔法法杖"));
+
+    // 术语复用：命中的单元在调用 AI 之前直接填充译文
+    let lookup: HashMap<String, String> = reuse
+        .iter()
+        .map(|e| (e.source.to_lowercase(), e.target.clone()))
+        .collect();
+    let mut reused = 0usize;
+    for pkg in &mut result.packages {
+        for unit in &mut pkg.units {
+            if let Some(target) = lookup.get(&unit.source.to_lowercase()) {
+                unit.target = target.clone();
+                unit.status = TranslationStatus::GlossaryReused;
+                unit.glossary_reused = true;
+                reused += 1;
+            }
+        }
+    }
+    assert_eq!(reused, 3, "三条术语应被直接复用");
+
+    // 提示词中同时注入已启用技能、自定义提示词与命中的术语
+    let mut settings = AppSettings::default();
+    settings.mc_version = "1.20.1".to_string();
+    settings.export_approved_only = true;
+    let skills = SkillStore::load_or_init(&data_dir).unwrap();
+    let (system, user) =
+        ai::build_prompt(&settings, ContentKind::Mod, skills.skills(), &reuse, &mod_pkg.units);
+    assert!(system.contains("Magic Wand => 魔法法杖"));
+    assert!(system.contains("Mystic Ore => 神秘矿石"));
+    assert!(system.contains("已启用技能"));
+    assert!(system.contains("译者自定义提示词"));
+    assert!(user.contains("item.example.wand"));
+    assert!(!user.contains("item.example.id"));
+
+    // ---------- 任务书写回：先计划，确认后执行，写回前必须备份 ----------
+    let quest_pkg_id = quest_pkg.id.clone();
+    {
+        let pkg = result
+            .packages
+            .iter_mut()
+            .find(|p| p.id == quest_pkg_id)
+            .unwrap();
+        for unit in &mut pkg.units {
+            unit.target = format!("【译】{}", unit.source);
+            unit.status = TranslationStatus::Approved;
+        }
+    }
+    let script_pkg_id = script_pkg.id.clone();
+    {
+        let pkg = result
+            .packages
+            .iter_mut()
+            .find(|p| p.id == script_pkg_id)
+            .unwrap();
+        pkg.units[0].target = "欢迎来到服务器！".to_string();
+        pkg.units[0].status = TranslationStatus::Approved;
+    }
+
+    // 只写回任务书这一个包
+    let plan = plan_writeback(&result, &db, Some(&quest_pkg_id)).unwrap();
+    assert_eq!(plan.files.len(), 1);
+    assert_eq!(plan.total_units, 3);
+    assert!(plan.backup_root.starts_with(db.backup_dir()));
+    // 生成计划阶段不得修改原文件
+    assert_eq!(fs::read_to_string(&quest_path).unwrap(), quest_original);
+
+    let report = execute_writeback(&plan).unwrap();
+    assert_eq!(report.files_written, 1);
+    assert_eq!(report.units_written, 3);
+    assert!(report.manifest_path.exists());
+
+    // 备份文件与写回前的原文完全一致
+    let backup_file = plan.backup_root.join(&plan.files[0].backup_rel);
+    assert_eq!(fs::read_to_string(&backup_file).unwrap(), quest_original);
+
+    let written = fs::read_to_string(&quest_path).unwrap();
+    assert!(written.contains("【译】A New Beginning"));
+    assert!(written.contains("【译】Craft a wooden pickaxe."));
+    assert!(written.contains("【译】Then mine stone."));
+    assert!(!written.contains("title: \"A New Beginning\""));
+
+    // 未被选中的 KubeJS 文件保持原样
+    assert_eq!(fs::read_to_string(&script_path).unwrap(), script_original);
+
+    // ---------- 模组汉化 → 导出汉化资源包 zip ----------
+    let mod_id = mod_pkg.id.clone();
+    {
+        let pkg = result
+            .packages
+            .iter_mut()
+            .find(|p| p.id == mod_id)
+            .unwrap();
+        for unit in &mut pkg.units {
+            unit.target = format!("译：{}", unit.source);
+            unit.status = TranslationStatus::Approved;
+        }
+    }
+    let out_dir = data_dir.join("exports");
+    let export_report = exporter::export_packages(&result, &[mod_id.clone()], &settings, &out_dir)
+        .unwrap();
+    assert_eq!(export_report.archives.len(), 1);
+    assert_eq!(export_report.total_entries, 2);
+    let archive_path = &export_report.archives[0].path;
+    assert!(archive_path.exists());
+    assert_eq!(archive_path.parent().unwrap(), out_dir.as_path());
+
+    let meta: serde_json::Value =
+        serde_json::from_str(&zip_text(archive_path, "pack.mcmeta")).unwrap();
+    assert_eq!(meta["pack"]["pack_format"], 15);
+
+    let lang: serde_json::Value =
+        serde_json::from_str(&zip_text(archive_path, "assets/example/lang/zh_cn.json")).unwrap();
+    assert_eq!(lang["item.example.wand"], "译：Magic Wand");
+    assert_eq!(lang["item.example.ore"], "译：Mystic Ore");
+    assert!(lang.get("item.example.id").is_none());
+}
+
+#[test]
+fn glossary_svg_import_persists_in_sqlite_and_supports_review_workflow() {
+    let tmp = TempDir::new("glossary");
+    let data_dir = tmp.path().join("caimeng_data");
+
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300">
+        <text data-en="Diamond Pickaxe" data-zh="钻石镐" x="10" y="20"></text>
+        <text data-en="Redstone" data-zh="红石" x="10" y="60"></text>
+        <text data-en="Nether Portal" data-zh="下界传送门" x="20" y="100"></text>
+    </svg>"#;
+
+    {
+        let mut db = Database::open_in(&data_dir).unwrap();
+        assert_eq!(db.path(), data_dir.join("glossary.sqlite3"));
+        let parsed = import_svg_glossary(svg, "glossary.svg").unwrap();
+        assert_eq!(parsed.entries.len(), 3);
+        assert_eq!(db.import_glossary(&parsed.entries).unwrap(), 3);
+
+        // 未审核的条目不会进入“翻译前复用”列表
+        let mut pending = NewGlossaryEntry::new("Ender Pearl", "末影珍珠");
+        pending.approved = false;
+        pending.category = "物品".to_string();
+        pending.origin = "review".to_string();
+        db.upsert_glossary(&pending).unwrap();
+
+        let stats = db.glossary_stats().unwrap();
+        assert_eq!(stats.total, 4);
+        assert_eq!(stats.approved, 3);
+
+        let reuse = db.glossary_for_reuse().unwrap();
+        assert_eq!(reuse.len(), 3);
+        assert!(reuse.iter().all(|e| e.approved));
+        assert!(!reuse.iter().any(|e| e.source == "Ender Pearl"));
+
+        // 审核历史写入 SQLite
+        db.record_review("unit-1", "Ender Pearl", "旧译", "末影珍珠", "approve")
+            .unwrap();
+        assert_eq!(db.history_count().unwrap(), 1);
+    }
+
+    assert!(data_dir.join("glossary.sqlite3").exists());
+
+    // 重新打开数据库，验证数据已持久化
+    let db = Database::open_in(&data_dir).unwrap();
+    let all = db.list_glossary("", false).unwrap();
+    assert_eq!(all.len(), 4);
+
+    // 搜索不区分大小写，并覆盖原文 / 译文 / 分类字段
+    let by_source = db.list_glossary("diamond", false).unwrap();
+    assert_eq!(by_source.len(), 1);
+    assert_eq!(by_source[0].target, "钻石镐");
+    let by_target = db.list_glossary("下界", false).unwrap();
+    assert_eq!(by_target.len(), 1);
+    assert_eq!(by_target[0].source, "Nether Portal");
+    let by_category = db.list_glossary("物品", false).unwrap();
+    assert_eq!(by_category.len(), 1);
+    assert_eq!(by_category[0].source, "Ender Pearl");
+
+    // 修改术语：审核通过后立即进入复用列表
+    let mut pearl = all
+        .iter()
+        .find(|e| e.source == "Ender Pearl")
+        .unwrap()
+        .clone();
+    assert!(!pearl.approved);
+    pearl.approved = true;
+    pearl.target = "末影珍珠（已审核）".to_string();
+    db.update_glossary(&pearl).unwrap();
+
+    let reuse = db.glossary_for_reuse().unwrap();
+    assert_eq!(reuse.len(), 4);
+    assert!(reuse.iter().any(|e| e.target == "末影珍珠（已审核）"));
+
+    // 删除术语
+    let redstone = all.iter().find(|e| e.source == "Redstone").unwrap();
+    db.delete_glossary(redstone.id).unwrap();
+    let stats = db.glossary_stats().unwrap();
+    assert_eq!(stats.total, 3);
+    assert_eq!(stats.approved, 3);
+}
+
+#[test]
+fn builtin_skills_are_editable_resettable_and_importable() {
+    let tmp = TempDir::new("skills");
+    let data_dir = tmp.path().join("caimeng_data");
+    let mut store = SkillStore::load_or_init(&data_dir).unwrap();
+
+    assert!(BUILTIN_SKILLS.len() >= 6, "至少内置 6 个技能");
+    assert!(store.skills().len() >= BUILTIN_SKILLS.len());
+    for def in BUILTIN_SKILLS {
+        let skill = store.get(def.id).expect("内置技能缺失");
+        assert!(skill.built_in);
+        assert!(
+            Path::new(&skill.path).exists(),
+            "内置技能 {} 未落盘到 skills 目录",
+            def.id
+        );
+        assert!(skill.path.contains("skills"));
+    }
+
+    // 修改内置技能并持久化到磁盘
+    let def = &BUILTIN_SKILLS[0];
+    let mut edited = store.get(def.id).unwrap().clone();
+    edited.content = "这是被用户修改过的内置技能内容。".to_string();
+    store.save(&mut edited).unwrap();
+
+    let mut reloaded = SkillStore::load_or_init(&data_dir).unwrap();
+    assert_eq!(
+        reloaded.get(def.id).unwrap().content,
+        "这是被用户修改过的内置技能内容。"
+    );
+
+    // 重置恢复内置默认内容
+    reloaded.reset_builtin(def.id).unwrap();
+    assert_eq!(reloaded.get(def.id).unwrap().content, def.content.trim());
+
+    // 内置技能不可删除
+    assert!(reloaded.delete_custom(def.id).is_err());
+    assert!(reloaded.get(def.id).is_some());
+
+    // 导入外部 Markdown 技能（带 front matter）
+    let import_src = tmp.path().join("my-style.md");
+    fs::write(
+        &import_src,
+        "---\nid: my-style\nname: 我的风格\ncategory: mod\ndescription: 统一译名风格\n---\n请保持物品名称简短、自然。\n",
+    )
+    .unwrap();
+    let imported = reloaded.import_file(&import_src).unwrap();
+    assert!(!imported.built_in);
+    assert_eq!(imported.id, "my-style");
+    assert_eq!(imported.category, ContentKind::Mod);
+    assert!(reloaded.get("my-style").is_some());
+
+    // 再次导入同名技能时自动避让 ID
+    let second = reloaded.import_file(&import_src).unwrap();
+    assert_eq!(second.id, "my-style-2");
+
+    // 新建并删除自定义技能
+    let custom = reloaded
+        .create_custom("任务书润色", ContentKind::QuestBook)
+        .unwrap();
+    assert!(!custom.built_in);
+    assert!(reloaded.get(&custom.id).is_some());
+    reloaded.delete_custom(&custom.id).unwrap();
+    assert!(reloaded.get(&custom.id).is_none());
+
+    // 启用 / 停用只影响注入给 AI 的技能集合
+    reloaded.apply_enabled(&["my-style".to_string()]);
+    assert_eq!(reloaded.enabled_ids(), vec!["my-style".to_string()]);
+    let relevant = reloaded.relevant_enabled(ContentKind::Mod);
+    assert_eq!(relevant.len(), 1);
+    assert_eq!(relevant[0].id, "my-style");
+    assert!(reloaded.relevant_enabled(ContentKind::QuestBook).is_empty());
+}
+
+#[test]
+fn ships_multiple_themes_and_covers_supported_versions_and_providers() {
+    // 至少 5 套互不相同的主题
+    assert!(THEMES.len() >= 5, "至少需要 5 套主题");
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    let mut accents = HashSet::new();
+    for theme in THEMES {
+        assert!(ids.insert(theme.id));
+        assert!(names.insert(theme.name));
+        assert!(accents.insert(theme.palette.accent.to_array()));
+        assert_eq!(theme_by_id(theme.id).id, theme.id);
+        let p = theme.p();
+        assert_ne!(p.bg, p.text, "主题 {} 背景与文字颜色不能相同", theme.id);
+        assert_ne!(p.accent, p.bg, "主题 {} 强调色不能与背景相同", theme.id);
+        assert_ne!(p.bg, p.card, "主题 {} 背景与卡片颜色不能相同", theme.id);
+    }
+    assert!(THEMES.iter().any(|t| t.is_dark));
+    assert!(THEMES.iter().any(|t| !t.is_dark));
+    assert_eq!(theme_by_id("missing-theme").id, THEMES[0].id);
+
+    // MC 1.12.2 → 最新版本的版本预设与 pack_format 换算
+    assert!(MC_VERSIONS.contains(&"1.12.2"));
+    assert!(MC_VERSIONS.iter().any(|v| v.starts_with("1.21")));
+    assert_eq!(mc_pack_format("1.12.2"), 3);
+    assert_eq!(mc_pack_format("1.20.1"), 15);
+    assert_eq!(mc_pack_format("1.21.1"), 34);
+    assert_eq!(mc_pack_format("1.21.4"), 46);
+    assert!(mc_pack_format("1.21.8+") >= mc_pack_format("1.21.4"));
+    assert!(mc_pack_format("自动检测") >= mc_pack_format("1.21.1"));
+
+    // 12 个 AI 平台预设，覆盖云端与本地部署
+    assert_eq!(ProviderKind::ALL.len(), 12);
+    let mut provider_ids = HashSet::new();
+    for kind in ProviderKind::ALL {
+        assert!(provider_ids.insert(kind.id()), "平台 ID 重复：{}", kind.id());
+        assert_eq!(ProviderKind::from_id(kind.id()), Some(kind));
+        assert!(!kind.default_base_url().is_empty());
+        assert!(!kind.default_model().is_empty());
+    }
+    assert!(ProviderKind::ALL.iter().any(|p| p.is_local()));
+    assert!(ProviderKind::ALL.iter().any(|p| !p.is_local()));
+    assert!(ProviderKind::Ollama.is_local());
+    assert!(ProviderKind::OpenAi.default_base_url().starts_with("https://"));
+
+    // 7 类可扫描内容
+    assert_eq!(ContentKind::ALL.len(), 7);
+    for kind in ContentKind::ALL {
+        assert_eq!(ContentKind::from_prompt_key(kind.prompt_key()), Some(kind));
+    }
+}

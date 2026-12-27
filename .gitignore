@@ -1,0 +1,9 @@
+/target/
+/release/
+/caimeng_data/
+/test-output/
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+Thumbs.db

@@ -15,8 +15,8 @@ use crate::ai::BatchResult;
 use crate::db::{Database, GlossaryStats};
 use crate::exporter::ExportReport;
 use crate::model::{
-    AppSettings, ContentKind, GlossaryEntry, NewGlossaryEntry, ScanResult, Skill, Toast, ToastKind,
-    TranslationStatus, TranslationUnit, APP_NAME, APP_VERSION,
+    AppSettings, ContentKind, GlossaryEntry, NewGlossaryEntry, ProviderKind, ScanResult, Skill,
+    Toast, ToastKind, TranslationStatus, TranslationUnit, APP_NAME, APP_VERSION,
 };
 use crate::scanner::{self, ScanOptions};
 use crate::skills::SkillStore;
@@ -118,12 +118,14 @@ impl GlossaryEditor {
     }
 }
 
-pub(super) struct SvgPreview {
+pub(super) struct CsvPreview {
     pub(super) file_name: String,
     pub(super) entries: Vec<NewGlossaryEntry>,
     pub(super) warnings: Vec<String>,
-    pub(super) width: Option<f32>,
-    pub(super) height: Option<f32>,
+    pub(super) total_rows: usize,
+    pub(super) skipped_rows: usize,
+    pub(super) delimiter: char,
+    pub(super) has_header: bool,
 }
 
 pub(super) struct SkillEditor {
@@ -222,7 +224,7 @@ pub struct WorkshopApp {
     pub(super) glossary_dirty: bool,
     pub(super) glossary_editor: Option<GlossaryEditor>,
     pub(super) glossary_delete: Option<GlossaryEntry>,
-    pub(super) svg_preview: Option<SvgPreview>,
+    pub(super) csv_preview: Option<CsvPreview>,
     pub(super) prompt_kind: ContentKind,
     pub(super) selected_skill: Option<String>,
     pub(super) skill_editor: Option<SkillEditor>,
@@ -239,6 +241,11 @@ pub struct WorkshopApp {
     pub(super) ai_warnings: Vec<String>,
     pub(super) test_rx: Option<Receiver<Result<String, String>>>,
     pub(super) testing: bool,
+    pub(super) models_rx: Option<Receiver<(ProviderKind, Result<Vec<String>, String>)>>,
+    pub(super) fetching_models: bool,
+    pub(super) fetched_models: Vec<String>,
+    pub(super) fetched_models_for: Option<ProviderKind>,
+    pub(super) models_error: Option<String>,
     pub(super) pending_writeback: Option<WriteBackPlan>,
     pub(super) writeback_report: Option<WriteBackReport>,
     pub(super) export_report: Option<ExportReport>,
@@ -296,7 +303,7 @@ impl WorkshopApp {
             glossary_dirty: false,
             glossary_editor: None,
             glossary_delete: None,
-            svg_preview: None,
+            csv_preview: None,
             prompt_kind: ContentKind::Mod,
             selected_skill,
             skill_editor,
@@ -313,6 +320,11 @@ impl WorkshopApp {
             ai_warnings: Vec::new(),
             test_rx: None,
             testing: false,
+            models_rx: None,
+            fetching_models: false,
+            fetched_models: Vec::new(),
+            fetched_models_for: None,
+            models_error: None,
             pending_writeback: None,
             writeback_report: None,
             export_report: None,
@@ -559,7 +571,61 @@ impl WorkshopApp {
             }
         }
 
-        if self.ai_active || self.scanning || self.testing {
+        let mut models_result = None;
+        if let Some(rx) = &self.models_rx {
+            if let Ok(result) = rx.try_recv() {
+                models_result = Some(result);
+            }
+        }
+        if let Some((kind, result)) = models_result {
+            self.models_rx = None;
+            self.fetching_models = false;
+            if kind == self.settings.active_provider {
+                match result {
+                    Ok(models) => {
+                        self.fetched_models = models;
+                        self.fetched_models_for = Some(kind);
+                        self.models_error = None;
+                        let current = self.settings.provider.model.trim().to_string();
+                        let needs_auto_pick = current.is_empty()
+                            || current == kind.default_model()
+                            || current == "your-model"
+                            || current == "local-model";
+                        let mut auto_selected = None;
+                        if needs_auto_pick
+                            && !self.fetched_models.iter().any(|model| model == &current)
+                        {
+                            if let Some(first) = self.fetched_models.first().cloned() {
+                                self.settings.provider.model = first.clone();
+                                self.settings_dirty = true;
+                                auto_selected = Some(first);
+                            }
+                        }
+                        let message = if let Some(model) = auto_selected {
+                            format!(
+                                "已获取 {} 个模型，并自动选择 {}；可在模型下拉框中切换",
+                                self.fetched_models.len(),
+                                model
+                            )
+                        } else {
+                            format!(
+                                "已获取 {} 个模型，可在模型下拉框中选择或继续手动填写",
+                                self.fetched_models.len()
+                            )
+                        };
+                        self.toast(message, ToastKind::Success);
+                    }
+                    Err(err) => {
+                        self.fetched_models.clear();
+                        self.fetched_models_for = None;
+                        self.models_error = Some(err.clone());
+                        self.toast(format!("获取模型列表失败：{err}"), ToastKind::Error);
+                    }
+                }
+            }
+        }
+
+        if self.ai_active || self.scanning || self.testing || self.fetching_models {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

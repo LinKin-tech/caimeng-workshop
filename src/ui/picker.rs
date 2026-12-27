@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerMode {
     ScanRoot,
-    SvgFile,
+    CsvFile,
     SkillFile,
 }
 
@@ -104,7 +104,7 @@ impl PathPicker {
             .to_ascii_lowercase();
         match self.mode {
             PickerMode::ScanRoot => true,
-            PickerMode::SvgFile => ext == "svg",
+            PickerMode::CsvFile => matches!(ext.as_str(), "csv" | "tsv"),
             PickerMode::SkillFile => matches!(ext.as_str(), "md" | "txt" | "skill" | "json"),
         }
     }
@@ -145,7 +145,7 @@ impl PathPicker {
     pub fn title(&self) -> &'static str {
         match self.mode {
             PickerMode::ScanRoot => "选择整合包、游戏目录或待扫描文件",
-            PickerMode::SvgFile => "导入 SVG 术语表",
+            PickerMode::CsvFile => "导入 CSV 术语表",
             PickerMode::SkillFile => "导入 AI Skill 文件",
         }
     }
@@ -337,8 +337,8 @@ impl PathPicker {
                                 result = PickerResult::Selected(file.clone());
                             }
                         } else if self.mode != PickerMode::ScanRoot {
-                            let label = if self.mode == PickerMode::SvgFile {
-                                "请选择 .svg 文件"
+                            let label = if self.mode == PickerMode::CsvFile {
+                                "请选择 .csv / .tsv 文件"
                             } else {
                                 "请选择 .md / .txt / .skill / .json 文件"
                             };

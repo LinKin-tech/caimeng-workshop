@@ -171,6 +171,194 @@ pub fn endpoint_url(
     .to_string()
 }
 
+/// 构造各协议的平台模型列表接口地址。
+/// 会容错处理用户误填的 `/chat/completions`、`/messages`、`/models` 后缀。
+pub fn models_endpoint_url(protocol: ApiProtocol, base_url: &str, api_key: &str) -> String {
+    let raw = base_url.trim().trim_end_matches('/');
+    match protocol {
+        ApiProtocol::OpenAi => {
+            if raw.ends_with("/models") {
+                raw.to_string()
+            } else if let Some(base) = raw.strip_suffix("/chat/completions") {
+                format!("{base}/models")
+            } else {
+                format!("{raw}/models")
+            }
+        }
+        ApiProtocol::Anthropic => {
+            if raw.ends_with("/models") {
+                raw.to_string()
+            } else if let Some(base) = raw.strip_suffix("/messages") {
+                if base.ends_with("/v1") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1/models")
+                }
+            } else if raw.ends_with("/v1") {
+                format!("{raw}/models")
+            } else {
+                format!("{raw}/v1/models")
+            }
+        }
+        ApiProtocol::Gemini => {
+            let base = raw.strip_suffix("/models").unwrap_or(raw);
+            let path =
+                if base.ends_with("/v1beta") || base.ends_with("/v1") || base.ends_with("/v1alpha")
+                {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1beta/models")
+                };
+            let key = api_key.trim();
+            if key.is_empty() {
+                path
+            } else if path.contains('?') {
+                format!("{path}&key={key}")
+            } else {
+                format!("{path}?key={key}")
+            }
+        }
+    }
+}
+
+fn get_models_json(config: &crate::model::ProviderConfig, protocol: ApiProtocol) -> Result<Value> {
+    let url = models_endpoint_url(protocol, &config.base_url, &config.api_key);
+    let timeout = Duration::from_secs(config.timeout_secs.clamp(5, 30));
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    let mut request = agent.get(&url);
+    match protocol {
+        ApiProtocol::OpenAi => {
+            if !config.api_key.trim().is_empty() {
+                request = request.set(
+                    "Authorization",
+                    &format!("Bearer {}", config.api_key.trim()),
+                );
+            }
+        }
+        ApiProtocol::Anthropic => {
+            request = request
+                .set("x-api-key", config.api_key.trim())
+                .set("anthropic-version", "2023-06-01");
+        }
+        ApiProtocol::Gemini => {}
+    }
+    let response = match request.call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            return Err(anyhow!(
+                "平台返回 HTTP {code}：{}",
+                extract_error_message(&text)
+            ));
+        }
+        Err(err) => return Err(anyhow!("网络请求失败：{err}")),
+    };
+    let text = response.into_string().context("无法读取模型列表响应")?;
+    serde_json::from_str::<Value>(&text).with_context(|| {
+        format!(
+            "模型列表接口返回的不是合法 JSON：{}",
+            crate::util::truncate_chars(text.trim(), 200)
+        )
+    })
+}
+
+/// 解析不同协议的模型列表响应，去重并保持平台返回顺序。
+pub fn parse_models_response(protocol: ApiProtocol, value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let candidates: Vec<&Value> = if protocol == ApiProtocol::Gemini {
+        ["/models", "/data"]
+            .into_iter()
+            .filter_map(|ptr| value.pointer(ptr).and_then(Value::as_array))
+            .flatten()
+            .collect()
+    } else {
+        let arrays: Vec<&Vec<Value>> = ["/data", "/models"]
+            .into_iter()
+            .filter_map(|ptr| value.pointer(ptr).and_then(Value::as_array))
+            .collect();
+        if arrays.is_empty() {
+            value
+                .as_array()
+                .map(|items| items.iter().collect())
+                .unwrap_or_default()
+        } else {
+            arrays.into_iter().flatten().collect()
+        }
+    };
+
+    for item in candidates {
+        let raw = match item {
+            Value::String(text) => Some(text.as_str()),
+            Value::Object(_) => {
+                if protocol == ApiProtocol::Gemini {
+                    if let Some(methods) = item
+                        .get("supportedGenerationMethods")
+                        .and_then(Value::as_array)
+                    {
+                        if !methods
+                            .iter()
+                            .any(|method| method.as_str() == Some("generateContent"))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                item.get("id")
+                    .or_else(|| item.get("name"))
+                    .or_else(|| item.get("model"))
+                    .and_then(Value::as_str)
+            }
+            _ => None,
+        };
+        let Some(raw) = raw else { continue };
+        let mut name = raw.trim();
+        if protocol == ApiProtocol::Gemini {
+            name = name.strip_prefix("models/").unwrap_or(name);
+        }
+        if name.is_empty() {
+            continue;
+        }
+        if seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// 请求平台模型列表。只使用当前平台的 API 地址、Key 与协议，不需要模型名。
+pub fn fetch_models(
+    config: &crate::model::ProviderConfig,
+    _kind: ProviderKind,
+) -> Result<Vec<String>> {
+    let protocol = config.protocol;
+    if config.base_url.trim().is_empty() {
+        return Err(anyhow!("请先填写 API 地址"));
+    }
+    if !(config.base_url.trim().starts_with("http://")
+        || config.base_url.trim().starts_with("https://"))
+    {
+        return Err(anyhow!("API 地址需要以 http:// 或 https:// 开头"));
+    }
+    if !_kind.is_local() && config.api_key.trim().is_empty() {
+        return Err(anyhow!("获取云端平台模型列表需要 API Key"));
+    }
+    let value = get_models_json(config, protocol)?;
+    if let Some(err) = value.pointer("/error/message").and_then(Value::as_str) {
+        return Err(anyhow!(
+            "平台错误：{}",
+            crate::util::truncate_chars(err, 300)
+        ));
+    }
+    let models = parse_models_response(protocol, &value);
+    if models.is_empty() {
+        return Err(anyhow!(
+            "平台返回了空的模型列表，请检查 API 地址、协议与 API Key，或继续手动填写模型名称"
+        ));
+    }
+    Ok(models)
+}
+
 pub fn build_request_body(
     protocol: ApiProtocol,
     config: &crate::model::ProviderConfig,
@@ -567,6 +755,75 @@ mod tests {
             glossary_reused: false,
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn model_list_urls_are_built_per_protocol() {
+        assert_eq!(
+            models_endpoint_url(ApiProtocol::OpenAi, "https://api.example.com/v1/", "k"),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            models_endpoint_url(
+                ApiProtocol::OpenAi,
+                "https://api.example.com/v1/chat/completions",
+                "k"
+            ),
+            "https://api.example.com/v1/models"
+        );
+        assert_eq!(
+            models_endpoint_url(ApiProtocol::Anthropic, "https://api.anthropic.com", "k"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            models_endpoint_url(ApiProtocol::Anthropic, "https://api.anthropic.com/v1", "k"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            models_endpoint_url(
+                ApiProtocol::Gemini,
+                "https://generativelanguage.googleapis.com",
+                "secret"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models?key=secret"
+        );
+        assert_eq!(
+            models_endpoint_url(
+                ApiProtocol::Gemini,
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                ""
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+    }
+
+    #[test]
+    fn parses_model_lists_from_each_protocol() {
+        let openai = json!({"object":"list","data":[{"id":"gpt-4.1-mini"},{"id":"gpt-4.1"},{"id":"gpt-4.1-mini"}]});
+        assert_eq!(
+            parse_models_response(ApiProtocol::OpenAi, &openai),
+            vec!["gpt-4.1-mini", "gpt-4.1"]
+        );
+        let anthropic =
+            json!({"data":[{"id":"claude-sonnet-4-20250514","type":"model"}],"has_more":false});
+        assert_eq!(
+            parse_models_response(ApiProtocol::Anthropic, &anthropic),
+            vec!["claude-sonnet-4-20250514"]
+        );
+        let gemini = json!({"models":[
+            {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent","countTokens"]},
+            {"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]},
+            {"name":"models/gemini-2.5-pro"}
+        ]});
+        assert_eq!(
+            parse_models_response(ApiProtocol::Gemini, &gemini),
+            vec!["gemini-2.5-flash", "gemini-2.5-pro"]
+        );
+        let bare = json!(["local-model-a", "local-model-b"]);
+        assert_eq!(
+            parse_models_response(ApiProtocol::OpenAi, &bare),
+            vec!["local-model-a", "local-model-b"]
+        );
     }
 
     #[test]

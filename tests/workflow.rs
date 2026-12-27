@@ -1,7 +1,8 @@
 //! 端到端集成测试：通过公开 API 验证「扫描 → 术语复用 → AI 提示词 → 写回备份 → 资源包导出」主流程，
-//! 以及术语库持久化、SVG 导入、Skills 修改与主题 / 版本 / 平台预设等基础能力。
+//! 以及术语库持久化、CSV 导入、Skills 修改与主题 / 版本 / 平台预设等基础能力。
 
 use caimeng_workshop::ai;
+use caimeng_workshop::csv_import::import_csv_glossary;
 use caimeng_workshop::db::Database;
 use caimeng_workshop::exporter;
 use caimeng_workshop::model::{
@@ -10,7 +11,6 @@ use caimeng_workshop::model::{
 use caimeng_workshop::prompts::BUILTIN_SKILLS;
 use caimeng_workshop::scanner::{scan_path, ScanOptions};
 use caimeng_workshop::skills::SkillStore;
-use caimeng_workshop::svg_import::import_svg_glossary;
 use caimeng_workshop::themes::{theme_by_id, THEMES};
 use caimeng_workshop::util::mc_pack_format;
 use caimeng_workshop::writer::{execute_writeback, plan_writeback};
@@ -166,15 +166,11 @@ fn scans_pack_reuses_glossary_writes_back_with_backup_and_exports_resource_pack(
     let mut db = Database::open_in(&data_dir).unwrap();
     assert_eq!(db.path(), data_dir.join("glossary.sqlite3"));
 
-    // SVG 术语表 → SQLite → 翻译前复用列表
-    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="200">
-        <g data-source="Magic Wand" data-target="魔法法杖" data-category="物品"></g>
-        <g data-source="Mystic Ore" data-target="神秘矿石" data-category="物品"></g>
-        <text data-en="Shadow Quality" data-zh="阴影质量" x="20" y="120"></text>
-    </svg>"#;
-    let svg_result = import_svg_glossary(svg, "terms.svg").unwrap();
-    assert_eq!(svg_result.entries.len(), 3);
-    assert_eq!(db.import_glossary(&svg_result.entries).unwrap(), 3);
+    // CSV 术语表 → SQLite → 翻译前复用列表
+    let csv = "source,target,category\nMagic Wand,魔法法杖,物品\nMystic Ore,神秘矿石,物品\nShadow Quality,阴影质量,光影\n";
+    let csv_result = import_csv_glossary(csv).unwrap();
+    assert_eq!(csv_result.entries.len(), 3);
+    assert_eq!(db.import_glossary(&csv_result.entries).unwrap(), 3);
 
     let reuse = db.glossary_for_reuse().unwrap();
     assert_eq!(reuse.len(), 3);
@@ -205,8 +201,13 @@ fn scans_pack_reuses_glossary_writes_back_with_backup_and_exports_resource_pack(
     settings.mc_version = "1.20.1".to_string();
     settings.export_approved_only = true;
     let skills = SkillStore::load_or_init(&data_dir).unwrap();
-    let (system, user) =
-        ai::build_prompt(&settings, ContentKind::Mod, skills.skills(), &reuse, &mod_pkg.units);
+    let (system, user) = ai::build_prompt(
+        &settings,
+        ContentKind::Mod,
+        skills.skills(),
+        &reuse,
+        &mod_pkg.units,
+    );
     assert!(system.contains("Magic Wand => 魔法法杖"));
     assert!(system.contains("Mystic Ore => 神秘矿石"));
     assert!(system.contains("已启用技能"));
@@ -267,19 +268,15 @@ fn scans_pack_reuses_glossary_writes_back_with_backup_and_exports_resource_pack(
     // ---------- 模组汉化 → 导出汉化资源包 zip ----------
     let mod_id = mod_pkg.id.clone();
     {
-        let pkg = result
-            .packages
-            .iter_mut()
-            .find(|p| p.id == mod_id)
-            .unwrap();
+        let pkg = result.packages.iter_mut().find(|p| p.id == mod_id).unwrap();
         for unit in &mut pkg.units {
             unit.target = format!("译：{}", unit.source);
             unit.status = TranslationStatus::Approved;
         }
     }
     let out_dir = data_dir.join("exports");
-    let export_report = exporter::export_packages(&result, &[mod_id.clone()], &settings, &out_dir)
-        .unwrap();
+    let export_report =
+        exporter::export_packages(&result, &[mod_id.clone()], &settings, &out_dir).unwrap();
     assert_eq!(export_report.archives.len(), 1);
     assert_eq!(export_report.total_entries, 2);
     let archive_path = &export_report.archives[0].path;
@@ -298,20 +295,17 @@ fn scans_pack_reuses_glossary_writes_back_with_backup_and_exports_resource_pack(
 }
 
 #[test]
-fn glossary_svg_import_persists_in_sqlite_and_supports_review_workflow() {
+fn glossary_csv_import_persists_in_sqlite_and_supports_review_workflow() {
     let tmp = TempDir::new("glossary");
     let data_dir = tmp.path().join("caimeng_data");
 
-    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300">
-        <text data-en="Diamond Pickaxe" data-zh="钻石镐" x="10" y="20"></text>
-        <text data-en="Redstone" data-zh="红石" x="10" y="60"></text>
-        <text data-en="Nether Portal" data-zh="下界传送门" x="20" y="100"></text>
-    </svg>"#;
+    // 不包含分类列：导入后默认分类为「CSV 导入」，仅 Ender Pearl 归入「物品」
+    let csv = "原文,译文\nDiamond Pickaxe,钻石镐\nRedstone,红石\nNether Portal,下界传送门\n";
 
     {
         let mut db = Database::open_in(&data_dir).unwrap();
         assert_eq!(db.path(), data_dir.join("glossary.sqlite3"));
-        let parsed = import_svg_glossary(svg, "glossary.svg").unwrap();
+        let parsed = import_csv_glossary(csv).unwrap();
         assert_eq!(parsed.entries.len(), 3);
         assert_eq!(db.import_glossary(&parsed.entries).unwrap(), 3);
 
@@ -487,7 +481,11 @@ fn ships_multiple_themes_and_covers_supported_versions_and_providers() {
     assert_eq!(ProviderKind::ALL.len(), 12);
     let mut provider_ids = HashSet::new();
     for kind in ProviderKind::ALL {
-        assert!(provider_ids.insert(kind.id()), "平台 ID 重复：{}", kind.id());
+        assert!(
+            provider_ids.insert(kind.id()),
+            "平台 ID 重复：{}",
+            kind.id()
+        );
         assert_eq!(ProviderKind::from_id(kind.id()), Some(kind));
         assert!(!kind.default_base_url().is_empty());
         assert!(!kind.default_model().is_empty());
@@ -495,7 +493,9 @@ fn ships_multiple_themes_and_covers_supported_versions_and_providers() {
     assert!(ProviderKind::ALL.iter().any(|p| p.is_local()));
     assert!(ProviderKind::ALL.iter().any(|p| !p.is_local()));
     assert!(ProviderKind::Ollama.is_local());
-    assert!(ProviderKind::OpenAi.default_base_url().starts_with("https://"));
+    assert!(ProviderKind::OpenAi
+        .default_base_url()
+        .starts_with("https://"));
 
     // 7 类可扫描内容
     assert_eq!(ContentKind::ALL.len(), 7);

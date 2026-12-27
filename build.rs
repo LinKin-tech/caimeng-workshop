@@ -12,8 +12,8 @@ fn main() {
     res.set_icon("assets/icon.ico");
     res.set("ProductName", "彩梦汉化工坊");
     res.set("FileDescription", "Minecraft 整合包汉化工作台");
-    res.set("ProductVersion", "1.0.0");
-    res.set("FileVersion", "1.0.0");
+    res.set("ProductVersion", "1.1.0");
+    res.set("FileVersion", "1.1.0");
 
     // 在非 Windows 宿主机上交叉编译时，winres 默认调用不带前缀的 windres/ar，
     // 这里改为 mingw-w64 的交叉工具（可通过 WINDRES / AR 环境变量覆盖）。

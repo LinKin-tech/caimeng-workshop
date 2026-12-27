@@ -1,14 +1,14 @@
 use super::{
-    AiJob, AiMsg, EditorAction, GlossaryEditor, Page, SkillEditor, SvgPreview, WorkshopApp,
+    AiJob, AiMsg, CsvPreview, EditorAction, GlossaryEditor, Page, SkillEditor, WorkshopApp,
 };
 use crate::ai;
+use crate::csv_import;
 use crate::exporter;
 use crate::model::{
     ApiProtocol, ContentKind, GlossaryEntry, NewGlossaryEntry, ProviderConfig, ProviderKind, Skill,
     ToastKind, TranslationStatus, TranslationUnit, APP_NAME, APP_TAGLINE, APP_VERSION, MC_VERSIONS,
 };
 use crate::prompts;
-use crate::svg_import;
 use crate::themes::THEMES;
 use crate::ui::picker::{PickerMode, PickerResult};
 use crate::ui::theme::{contrast_text, kind_color, paint_logo};
@@ -351,7 +351,10 @@ impl WorkshopApp {
                     color
                 }))
                 .fill(if selected { p.accent } else { p.card })
-                .stroke(Stroke::new(1.0_f32, if selected { p.accent } else { p.border }))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if selected { p.accent } else { p.border },
+                ))
                 .rounding(egui::Rounding::same(99.0));
                 if ui.add(btn).clicked() {
                     new_filter = Some(*filter);
@@ -1126,30 +1129,34 @@ impl WorkshopApp {
                         ToastKind::Info,
                     );
                 }
-                PickerMode::SvgFile => match fs::read_to_string(&path) {
-                    Ok(svg) => {
+                PickerMode::CsvFile => match fs::read(&path) {
+                    Ok(bytes) => {
                         let file_name = path
                             .file_name()
                             .and_then(|name| name.to_str())
-                            .unwrap_or("glossary.svg")
+                            .unwrap_or("glossary.csv")
                             .to_string();
-                        match svg_import::import_svg_glossary(&svg, &file_name) {
+                        let parsed = csv_import::decode_csv_bytes(&bytes)
+                            .and_then(|text| csv_import::import_csv_glossary(&text));
+                        match parsed {
                             Ok(result) => {
-                                self.svg_preview = Some(SvgPreview {
+                                self.csv_preview = Some(CsvPreview {
                                     file_name,
                                     entries: result.entries,
                                     warnings: result.warnings,
-                                    width: result.width,
-                                    height: result.height,
+                                    total_rows: result.total_rows,
+                                    skipped_rows: result.skipped_rows,
+                                    delimiter: result.delimiter,
+                                    has_header: result.has_header,
                                 });
                             }
                             Err(err) => {
-                                self.toast(format!("SVG 解析失败：{err:#}"), ToastKind::Error)
+                                self.toast(format!("CSV 解析失败：{err:#}"), ToastKind::Error)
                             }
                         }
                     }
                     Err(err) => self.toast(
-                        format!("无法读取 SVG 文件 {}：{err}", path.display()),
+                        format!("无法读取 CSV 文件 {}：{err}", path.display()),
                         ToastKind::Error,
                     ),
                 },
@@ -1620,7 +1627,7 @@ impl WorkshopApp {
 
     pub(super) fn show_modals(&mut self, ctx: &egui::Context) {
         self.modal_glossary_editor(ctx);
-        self.modal_svg_preview(ctx);
+        self.modal_csv_preview(ctx);
         self.modal_glossary_delete(ctx);
         self.modal_writeback_plan(ctx);
         self.modal_writeback_report(ctx);
@@ -1760,8 +1767,8 @@ impl WorkshopApp {
         }
     }
 
-    fn modal_svg_preview(&mut self, ctx: &egui::Context) {
-        let Some(preview) = self.svg_preview.take() else {
+    fn modal_csv_preview(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.csv_preview.take() else {
             return;
         };
         let t = self.theme;
@@ -1769,11 +1776,17 @@ impl WorkshopApp {
         let mut open = true;
         let mut close_requested = false;
         let mut confirm = false;
-        egui::Window::new("导入 SVG 术语")
+        let delimiter_label = match preview.delimiter {
+            ',' => "逗号",
+            ';' => "分号",
+            '\t' => "Tab",
+            _ => "自定义",
+        };
+        egui::Window::new("导入 CSV 术语表")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(640.0)
+            .default_width(660.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
@@ -1782,14 +1795,21 @@ impl WorkshopApp {
                         .strong()
                         .color(p.text),
                 );
-                let size = match (preview.width, preview.height) {
-                    (Some(w), Some(h)) => format!(" · {w:.0} × {h:.0}"),
-                    _ => String::new(),
-                };
                 ui.label(
-                    RichText::new(format!("共提取 {} 条术语{}", preview.entries.len(), size))
-                        .size(12.5)
-                        .color(p.text_muted),
+                    RichText::new(format!(
+                        "共读取 {} 行，可导入 {} 条术语，跳过 {} 行 · 分隔符：{} · {}",
+                        preview.total_rows,
+                        preview.entries.len(),
+                        preview.skipped_rows,
+                        delimiter_label,
+                        if preview.has_header {
+                            "已识别表头"
+                        } else {
+                            "未检测到表头，按列顺序读取"
+                        }
+                    ))
+                    .size(12.5)
+                    .color(p.text_muted),
                 );
                 if !preview.warnings.is_empty() {
                     ui.add_space(6.0);
@@ -1800,16 +1820,29 @@ impl WorkshopApp {
                                 .color(p.warning),
                         );
                     }
+                    if preview.warnings.len() > 4 {
+                        ui.label(
+                            RichText::new(format!(
+                                "另有 {} 条提示未显示",
+                                preview.warnings.len() - 4
+                            ))
+                            .size(11.5)
+                            .color(p.text_faint),
+                        );
+                    }
                 }
                 ui.add_space(8.0);
-                field_label(ui, &t, "提取预览（最多显示 12 条）");
+                field_label(ui, &t, "导入预览（最多显示 12 条）");
                 ScrollArea::vertical()
                     .max_height(270.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if preview.entries.is_empty() {
                             ui.label(
-                                RichText::new("没有识别到可用的原文/译文对。").color(p.text_muted),
+                                RichText::new(
+                                    "没有识别到可用的原文/译文对，请检查 CSV 列名与内容。",
+                                )
+                                .color(p.text_muted),
                             );
                         }
                         for (index, entry) in preview.entries.iter().take(12).enumerate() {
@@ -1832,6 +1865,33 @@ impl WorkshopApp {
                                             .size(12.5)
                                             .color(p.secondary),
                                     );
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    let status = if entry.approved {
+                                        "已审核"
+                                    } else {
+                                        "待审核"
+                                    };
+                                    let status_color =
+                                        if entry.approved { p.success } else { p.warning };
+                                    ui.label(
+                                        RichText::new(format!("分类：{}", entry.category))
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                    ui.label(RichText::new("·").size(11.0).color(p.text_faint));
+                                    ui.label(RichText::new(status).size(11.0).color(status_color));
+                                    if !entry.note.trim().is_empty() {
+                                        ui.label(RichText::new("·").size(11.0).color(p.text_faint));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "备注：{}",
+                                                truncate_chars(&entry.note, 60)
+                                            ))
+                                            .size(11.0)
+                                            .color(p.text_faint),
+                                        );
+                                    }
                                 });
                             });
                             ui.add_space(4.0);
@@ -1860,14 +1920,14 @@ impl WorkshopApp {
                 Ok(imported) => {
                     self.refresh_glossary();
                     self.toast(
-                        format!("SVG 术语已导入：新增或更新 {imported} 条"),
+                        format!("CSV 术语已导入：新增或更新 {imported} 条"),
                         ToastKind::Success,
                     );
                 }
-                Err(err) => self.toast(format!("SVG 术语导入失败：{err:#}"), ToastKind::Error),
+                Err(err) => self.toast(format!("CSV 术语导入失败：{err:#}"), ToastKind::Error),
             }
         } else if still_open {
-            self.svg_preview = Some(preview);
+            self.csv_preview = Some(preview);
         }
     }
 
@@ -2269,11 +2329,19 @@ impl WorkshopApp {
                             if primary_button(ui, &t, "＋ 新增术语", true).clicked() {
                                 self.glossary_editor = Some(GlossaryEditor::new());
                             }
-                            if soft_button(ui, &t, "导入 SVG 术语表", true).clicked() {
-                                self.picker = Some(super::PathPicker::new(PickerMode::SvgFile, ""));
+                            if soft_button(ui, &t, "导入 CSV 术语表", true).clicked() {
+                                self.picker = Some(super::PathPicker::new(PickerMode::CsvFile, ""));
                             }
                         });
                     });
+                    ui.add_space(5.0);
+                    ui.label(
+                        RichText::new(
+                            "CSV 格式：表头支持 source,target 或 原文,译文，可选 category,note,approved（分类,备注,已审核）；支持逗号、分号或 Tab 分隔。",
+                        )
+                        .size(11.0)
+                        .color(p.text_faint),
+                    );
                     if self.glossary_dirty {
                         self.refresh_glossary();
                     }
@@ -2288,7 +2356,7 @@ impl WorkshopApp {
                             &t,
                             "▦",
                             "术语库还是空的",
-                            "可以手动新增术语、导入 SVG 术语表，或在审核译文时一键加入术语库。",
+                            "可以手动新增术语、导入 CSV 术语表，或在审核译文时一键加入术语库。",
                         );
                     });
                     return;
@@ -3071,6 +3139,7 @@ impl WorkshopApp {
 
         let mut switch_to: Option<ProviderKind> = None;
         let mut test_now = false;
+        let mut fetch_models_now = false;
         let mut reset_provider = false;
         let mut switch_theme: Option<&'static str> = None;
         let mut copy_text: Option<String> = None;
@@ -3101,7 +3170,7 @@ impl WorkshopApp {
                             ui,
                             &t,
                             "AI 平台",
-                            "支持主流云端平台与本地部署；每个平台独立保存 API Key、模型与请求参数。",
+                            "支持主流云端平台与本地部署；每个平台独立保存 API Key、模型与请求参数，点击「获取模型列表」即可下拉选择，无需逐项手动填写。",
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             pill(ui, &t, &format!("当前：{}", active.label()), p.accent);
@@ -3200,13 +3269,37 @@ impl WorkshopApp {
                                 ui,
                                 &t,
                                 if self.testing { "测试中…" } else { "测试连接" },
-                                !self.testing,
+                                !self.testing && !self.fetching_models,
                             )
                             .clicked()
                             {
                                 test_now = true;
                             }
-                            if secondary_button(ui, &t, "恢复默认", !self.testing).clicked() {
+                            if self.fetching_models {
+                                ui.spinner();
+                            }
+                            if soft_button(
+                                ui,
+                                &t,
+                                if self.fetching_models {
+                                    "获取中…"
+                                } else {
+                                    "获取模型列表"
+                                },
+                                !self.testing && !self.fetching_models,
+                            )
+                            .clicked()
+                            {
+                                fetch_models_now = true;
+                            }
+                            if secondary_button(
+                                ui,
+                                &t,
+                                "恢复默认",
+                                !self.testing && !self.fetching_models,
+                            )
+                            .clicked()
+                            {
                                 reset_provider = true;
                             }
                         });
@@ -3249,17 +3342,93 @@ impl WorkshopApp {
                             }
                             ui.end_row();
 
-                            ui.label(RichText::new("模型名称").color(p.text_muted));
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut self.settings.provider.model)
-                                        .desired_width(field_w)
-                                        .hint_text("例如 gpt-4.1-mini / deepseek-chat / qwen2.5:7b"),
-                                )
-                                .changed()
-                            {
-                                self.settings_dirty = true;
-                            }
+                            ui.label(RichText::new("模型").color(p.text_muted));
+                            ui.vertical(|ui| {
+                                let available_models = if self.fetched_models_for == Some(active) {
+                                    self.fetched_models.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                let list_ready = !available_models.is_empty();
+                                let mut model_value = self.settings.provider.model.clone();
+                                ui.horizontal(|ui| {
+                                    if list_ready {
+                                        let selected_text = if model_value.trim().is_empty() {
+                                            "请选择模型".to_string()
+                                        } else {
+                                            truncate_chars(&model_value, 40)
+                                        };
+                                        let mut picked: Option<String> = None;
+                                        ComboBox::from_id_salt("ai_model_combo")
+                                            .width(300.0)
+                                            .selected_text(selected_text)
+                                            .show_ui(ui, |ui| {
+                                                for name in &available_models {
+                                                    if ui
+                                                        .selectable_label(
+                                                            model_value == *name,
+                                                            name,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        picked = Some(name.clone());
+                                                    }
+                                                }
+                                            });
+                                        if let Some(name) = picked {
+                                            model_value = name;
+                                        }
+                                    }
+                                    let manual_width = if list_ready { 190.0 } else { field_w };
+                                    ui.add(
+                                        TextEdit::singleline(&mut model_value)
+                                            .desired_width(manual_width)
+                                            .hint_text(
+                                                "可手动填写，例如 gpt-4.1-mini / deepseek-chat / qwen2.5:7b",
+                                            ),
+                                    );
+                                });
+                                if model_value != self.settings.provider.model {
+                                    self.settings.provider.model = model_value;
+                                    self.settings_dirty = true;
+                                }
+                                if self.fetching_models {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("正在请求平台模型列表…")
+                                                .size(11.5)
+                                                .color(p.text_muted),
+                                        );
+                                    });
+                                } else if let Some(err) = &self.models_error {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "获取模型列表失败：{}",
+                                            truncate_chars(err, 140)
+                                        ))
+                                        .size(11.5)
+                                        .color(p.warning),
+                                    );
+                                } else if list_ready {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "已获取 {} 个模型，可直接选择；也可继续手动填写。",
+                                            available_models.len()
+                                        ))
+                                        .size(11.5)
+                                        .color(p.success),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "先填写 API 地址与 API Key，再点击右上角「获取模型列表」；本地模型 Key 可留空，也可以直接手动填写模型名称。",
+                                        )
+                                        .size(11.5)
+                                        .color(p.text_faint),
+                                    );
+                                }
+                            });
                             ui.end_row();
 
                             ui.label(RichText::new("接口协议").color(p.text_muted));
@@ -3352,7 +3521,7 @@ impl WorkshopApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "提示：修改配置后请先「测试连接」，确认可用后再回到工作台开始 AI 翻译。",
+                            "提示：可先「获取模型列表」直接选择模型，也可手动填写；修改配置后请先「测试连接」，确认可用后再回到工作台开始 AI 翻译。",
                         )
                         .size(11.5)
                         .color(p.text_faint),
@@ -3650,6 +3819,11 @@ impl WorkshopApp {
         if let Some(kind) = switch_to {
             self.settings.switch_provider(kind);
             self.settings_dirty = true;
+            self.fetched_models.clear();
+            self.fetched_models_for = None;
+            self.models_error = None;
+            self.models_rx = None;
+            self.fetching_models = false;
             self.toast(
                 format!("已切换到 {}，该平台使用独立保存的配置", kind.label()),
                 ToastKind::Info,
@@ -3664,6 +3838,9 @@ impl WorkshopApp {
             self.settings.provider.timeout_secs = def.timeout_secs;
             self.settings.provider.max_tokens = def.max_tokens;
             self.settings_dirty = true;
+            self.fetched_models.clear();
+            self.fetched_models_for = None;
+            self.models_error = None;
             self.toast(
                 "已恢复默认地址、模型与请求参数（API Key 保持不变）",
                 ToastKind::Info,
@@ -3672,6 +3849,43 @@ impl WorkshopApp {
         if let Some(id) = switch_theme {
             self.set_theme(&ctx, id);
             self.toast(format!("已切换主题：{}", self.theme.name), ToastKind::Info);
+        }
+        if fetch_models_now {
+            let cfg = self.settings.provider.clone();
+            let base = cfg.base_url.trim().to_string();
+            let key = cfg.api_key.trim().to_string();
+            let validation = if base.is_empty() {
+                Err("请先填写 API 地址".to_string())
+            } else if !(base.starts_with("http://") || base.starts_with("https://")) {
+                Err("API 地址需要以 http:// 或 https:// 开头".to_string())
+            } else if !active.is_local() && key.is_empty() {
+                Err(format!("{} 需要 API Key 才能获取模型列表", active.label()))
+            } else {
+                Ok(())
+            };
+            match validation {
+                Ok(()) => {
+                    let kind = active;
+                    let (tx, rx) = mpsc::channel();
+                    self.models_rx = Some(rx);
+                    self.fetching_models = true;
+                    self.models_error = None;
+                    self.fetched_models.clear();
+                    self.fetched_models_for = None;
+                    thread::spawn(move || {
+                        let result = ai::fetch_models(&cfg, kind).map_err(|e| format!("{e:#}"));
+                        let _ = tx.send((kind, result));
+                    });
+                    self.toast(
+                        format!("正在获取 {} 模型列表…", active.label()),
+                        ToastKind::Info,
+                    );
+                }
+                Err(err) => {
+                    self.models_error = Some(err.clone());
+                    self.toast(err, ToastKind::Warning);
+                }
+            }
         }
         if test_now {
             match self.settings.provider.validate(active) {
@@ -3770,7 +3984,7 @@ impl WorkshopApp {
                             ),
                             (
                                 "术语与 Skills",
-                                "翻译前直接复用已批准术语；支持 SVG 术语表导入、审核入库与自定义 / 内置 Skills。",
+                                "翻译前直接复用已批准术语；支持 CSV 术语表导入、审核入库与自定义 / 内置 Skills。",
                             ),
                         ] {
                             ui.allocate_ui_with_layout(

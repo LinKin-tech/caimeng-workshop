@@ -1,6 +1,6 @@
 [package]
 name = "caimeng-workshop"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "彩梦汉化工坊 — Minecraft 整合包汉化工作台"
 license = "MIT"
@@ -25,9 +25,9 @@ regex = "1.11"
 sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
-roxmltree = "0.20"
 anyhow = "1.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
+encoding_rs = "0.8"
 
 [build-dependencies]
 winres = "0.1"

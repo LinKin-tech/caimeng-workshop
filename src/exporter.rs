@@ -23,6 +23,10 @@ pub struct ExportArchive {
     pub kind: ContentKind,
     pub path: PathBuf,
     pub entries: usize,
+    /// 合并导出时的整合包 Minecraft 版本（如 `1.19.2`）；按内容包单独导出时为 `None`。
+    pub mc_version: Option<String>,
+    /// 合并导出时包含的内容包数量；按内容包单独导出时为 `0`。
+    pub merged_packages: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -32,7 +36,67 @@ pub struct ExportReport {
     pub warnings: Vec<String>,
 }
 
-/// 把指定（或全部）包中已翻译的语言条目导出为可直接加载的汉化资源包 zip。
+/// 一个内容包中可导出的译文，按目标语言文件路径（`pack_path`）分组。
+struct PackageSelection<'a> {
+    package: &'a ContentPackage,
+    grouped: BTreeMap<String, Vec<&'a TranslationUnit>>,
+}
+
+/// 按筛选条件收集可导出的译文；`package_ids` 为空表示全部内容包。
+///
+/// `apply_approved_filter` 为 `true` 时（「导出当前包」）遵守设置里的“仅导出已通过审核的译文”；
+/// 为 `false` 时（「导出全部」合并整体资源包）包含所有已汉化词条（草稿、已修改、复用术语等），
+/// 仅排除未翻译与已跳过的条目。
+fn select_exportable<'a>(
+    result: &'a ScanResult,
+    package_ids: &[String],
+    settings: &AppSettings,
+    apply_approved_filter: bool,
+) -> Vec<PackageSelection<'a>> {
+    let mut selected = Vec::new();
+    for package in &result.packages {
+        if !package_ids.is_empty() && !package_ids.iter().any(|id| id == &package.id) {
+            continue;
+        }
+        let mut grouped: BTreeMap<String, Vec<&TranslationUnit>> = BTreeMap::new();
+        for unit in &package.units {
+            let Some(pack_path) = &unit.pack_path else {
+                continue;
+            };
+            if !unit.has_translation() || unit.status == TranslationStatus::Skipped {
+                continue;
+            }
+            if apply_approved_filter
+                && settings.export_approved_only
+                && unit.status != TranslationStatus::Approved
+            {
+                continue;
+            }
+            grouped.entry(pack_path.clone()).or_default().push(unit);
+        }
+        selected.push(PackageSelection { package, grouped });
+    }
+    selected
+}
+
+fn count_external_reused(units: &[&TranslationUnit]) -> (usize, usize) {
+    let mut external = 0usize;
+    let mut cfpa = 0usize;
+    for unit in units {
+        if unit.status == TranslationStatus::ExternalReused {
+            external += 1;
+            if unit.note.contains("CFPA") {
+                cfpa += 1;
+            }
+        }
+    }
+    (external, cfpa)
+}
+
+/// 把指定内容包中已翻译的语言条目分别导出为独立的汉化资源包 zip（每个内容包一个 zip）。
+///
+/// 工作台的「导出当前包」使用本函数；「导出全部」请使用 [`export_merged_pack`]，把全部译文合并为
+/// 一个对应整合包版本的整体汉化资源包。
 pub fn export_packages(
     result: &ScanResult,
     package_ids: &[String],
@@ -43,37 +107,20 @@ pub fn export_packages(
         .with_context(|| format!("无法创建导出目录 {}", out_dir.display()))?;
     let mut report = ExportReport::default();
     let mut used_names = std::collections::HashSet::new();
-    for package in &result.packages {
-        if !package_ids.is_empty() && !package_ids.iter().any(|id| id == &package.id) {
-            continue;
-        }
-        let mut grouped: BTreeMap<String, Vec<&TranslationUnit>> = BTreeMap::new();
-        let mut external_reused = 0usize;
-        let mut cfpa_reused = 0usize;
-        for unit in &package.units {
-            let Some(pack_path) = &unit.pack_path else {
-                continue;
-            };
-            if !unit.has_translation() || unit.status == TranslationStatus::Skipped {
-                continue;
-            }
-            if settings.export_approved_only && unit.status != TranslationStatus::Approved {
-                continue;
-            }
-            if unit.status == TranslationStatus::ExternalReused {
-                external_reused += 1;
-                if unit.note.contains("CFPA") {
-                    cfpa_reused += 1;
-                }
-            }
-            grouped.entry(pack_path.clone()).or_default().push(unit);
-        }
+    for selection in select_exportable(result, package_ids, settings, true) {
+        let package = selection.package;
+        let grouped = selection.grouped;
         if grouped.is_empty() {
             report
                 .warnings
                 .push(format!("{}：没有可导出的译文", package.name));
             continue;
         }
+        let all_units: Vec<&TranslationUnit> = grouped
+            .values()
+            .flat_map(|units| units.iter().copied())
+            .collect();
+        let (external_reused, cfpa_reused) = count_external_reused(&all_units);
         let mut entries_written = 0usize;
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let version = package
@@ -106,23 +153,9 @@ pub fn export_packages(
                 merged.insert(unit.key.clone(), unit.target.clone());
             }
             let bytes = if is_legacy {
-                let mut out = String::new();
-                for (key, value) in &merged {
-                    out.push_str(key);
-                    out.push('=');
-                    out.push_str(
-                        &value
-                            .replace("\r\n", "\\n")
-                            .replace('\n', "\\n")
-                            .replace('\r', "\\r"),
-                    );
-                    out.push('\n');
-                }
-                out.into_bytes()
+                encode_legacy_lang(&merged)
             } else {
-                let mut bytes = serde_json::to_vec_pretty(&merged)?;
-                bytes.push(b'\n');
-                bytes
+                encode_json_lang(&merged)?
             };
             entries_written += units.len();
             files.push((pack_path.clone(), bytes));
@@ -199,6 +232,8 @@ pub fn export_packages(
             kind: package.kind,
             path: out_path,
             entries: entries_written,
+            mc_version: None,
+            merged_packages: 0,
         });
     }
     if report.archives.is_empty() {
@@ -211,6 +246,183 @@ pub fn export_packages(
             }
         ));
     }
+    Ok(report)
+}
+
+/// 把全部（或指定的多个）内容包中已汉化的语言条目合并导出为「一个」对应当前整合包版本的汉化资源包 zip。
+///
+/// 工作台的「导出全部」使用本函数：不再为每个模组单独生成一份资源包，而是把整合包内所有可导出的
+/// 译文（模组、资源包、光影包等）合并进同一个整体汉化资源包；`pack.mcmeta` 的 `pack_format`
+/// 依据整合包版本换算（如 1.19.2 → 9），文件名包含整合包名与版本。
+pub fn export_merged_pack(
+    result: &ScanResult,
+    package_ids: &[String],
+    settings: &AppSettings,
+    out_dir: &Path,
+) -> Result<ExportReport> {
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("无法创建导出目录 {}", out_dir.display()))?;
+    let mut report = ExportReport::default();
+    let selections: Vec<PackageSelection> = select_exportable(result, package_ids, settings, false)
+        .into_iter()
+        .filter(|selection| !selection.grouped.is_empty())
+        .collect();
+    if selections.is_empty() {
+        return Err(anyhow!(
+            "没有生成任何资源包：所选内容没有可导出的语言条目（需要先翻译或复用术语）"
+        ));
+    }
+
+    // 1) 先以各内容包自带的 zh_cn 译文为底稿：同一路径先到先得，不覆盖已写入的键。
+    let mut merged: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for selection in &selections {
+        for pack_path in selection.grouped.keys() {
+            let existing = load_existing_map(selection.package, pack_path);
+            let target = merged.entry(pack_path.clone()).or_default();
+            for (key, value) in existing {
+                target.entry(key).or_insert(value);
+            }
+        }
+    }
+
+    // 2) 再写入扫描到的译文（译文优先于底稿）；多个内容包给出同一路径同一键的不同译文时，
+    //    保留后扫描到的内容包译文并记录冲突提示。
+    let mut entries_written = 0usize;
+    let mut external_reused = 0usize;
+    let mut cfpa_reused = 0usize;
+    let mut conflicts = 0usize;
+    let mut written: BTreeMap<(String, String), String> = BTreeMap::new();
+    for selection in &selections {
+        for (pack_path, units) in &selection.grouped {
+            let target = merged
+                .get_mut(pack_path)
+                .expect("merged 底稿已在上一步为每个语言文件建立");
+            for unit in units {
+                let slot = (pack_path.clone(), unit.key.clone());
+                if let Some(previous) = written.get(&slot) {
+                    if previous != &unit.target {
+                        conflicts += 1;
+                    }
+                }
+                written.insert(slot, unit.target.clone());
+                target.insert(unit.key.clone(), unit.target.clone());
+                entries_written += 1;
+            }
+            let (external, cfpa) = count_external_reused(units);
+            external_reused += external;
+            cfpa_reused += cfpa;
+        }
+    }
+    if conflicts > 0 {
+        report.warnings.push(format!(
+            "合并时发现 {conflicts} 处「同一语言文件同一键」的译文冲突，已保留后扫描到的内容包译文"
+        ));
+    }
+
+    // 3) 整体资源包版本与 pack_format：优先使用扫描得到的整合包版本（如 1.19.2 → 9）。
+    let packages: Vec<&ContentPackage> = selections.iter().map(|s| s.package).collect();
+    let version = merged_mc_version(result, &packages, settings);
+    let pack_format = mc_pack_format(&version);
+    let pack_name = modpack_display_name(result);
+    let generated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let description = format!("{APP_NAME} · {pack_name} {version} 整合包整体汉化");
+
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mcmeta = json!({
+        "pack": {
+            "pack_format": pack_format,
+            "description": description
+        }
+    });
+    files.push((
+        "pack.mcmeta".to_string(),
+        serde_json::to_vec_pretty(&mcmeta)?,
+    ));
+
+    let mut language_files: Vec<String> = Vec::new();
+    for (pack_path, map) in &merged {
+        let bytes = if pack_path.to_ascii_lowercase().ends_with(".lang") {
+            encode_legacy_lang(map)
+        } else {
+            encode_json_lang(map)?
+        };
+        files.push((pack_path.clone(), bytes));
+        language_files.push(pack_path.clone());
+    }
+
+    let included_names: Vec<String> = selections
+        .iter()
+        .map(|s| s.package.name.clone())
+        .collect();
+    let merged_packages = included_names.len();
+    let mut manifest = json!({
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "package": pack_name,
+        "kind": "整合包整体汉化资源包",
+        "merged": true,
+        "mc_version": version,
+        "pack_format": pack_format,
+        "merged_packages": merged_packages,
+        "packages": included_names,
+        "language_files": language_files,
+        "source": result.root,
+        "generated_at": generated_at,
+        "entries": entries_written,
+        "note": "将本压缩包放入 resourcepacks 目录并在游戏中启用；已把整合包内全部可导出的汉化词条合并为单个整体汉化资源包。",
+    });
+    if external_reused > 0 {
+        manifest["external_reused_entries"] = json!(external_reused);
+        manifest["credits"] = json!(
+            "本资源包包含复用自外部开源汉化资源包的译文，署名与许可全文见压缩包内 CREDITS.txt。"
+        );
+        manifest["license"] = json!(if cfpa_reused > 0 {
+            "外部复用内容遵循原资源包许可证；其中来自 CFPA 的内容遵循 CC BY-NC-SA 4.0"
+        } else {
+            "外部复用内容遵循原资源包许可证，详见 CREDITS.txt"
+        });
+        if cfpa_reused > 0 {
+            manifest["cfpa_attribution"] = json!(CFPA_ATTRIBUTION);
+            manifest["cfpa_repo"] = json!(CFPA_REPO_URL);
+            manifest["cfpa_license"] = json!(CFPA_LICENSE);
+            manifest["cfpa_license_url"] = json!(CFPA_LICENSE_URL);
+        }
+        files.push((
+            "CREDITS.txt".to_string(),
+            build_credits(
+                &format!(
+                    "{pack_name} {version} 整合包整体汉化资源包（合并 {merged_packages} 个内容包）"
+                ),
+                &generated_at,
+                external_reused,
+                cfpa_reused,
+            )
+            .into_bytes(),
+        ));
+    }
+    files.push((
+        "caimeng_manifest.json".to_string(),
+        serde_json::to_vec_pretty(&manifest)?,
+    ));
+
+    let file_name = format!(
+        "{}-{}-{}.zip",
+        safe_archive_name(&pack_name),
+        safe_archive_name(&version),
+        safe_archive_name(&settings.target_lang)
+    );
+    let out_path = out_dir.join(file_name);
+    write_zip(&out_path, &files)?;
+    report.total_entries = entries_written;
+    report.archives.push(ExportArchive {
+        package_id: String::new(),
+        name: format!("{pack_name} · {version} 整合包整体汉化"),
+        kind: ContentKind::ResourcePack,
+        path: out_path,
+        entries: entries_written,
+        mc_version: Some(version),
+        merged_packages,
+    });
     Ok(report)
 }
 
@@ -242,6 +454,78 @@ fn build_credits(package: &str, generated_at: &str, external_reused: usize, cfpa
     out.push_str("复用内容按「命名空间 + 语言键」直接取自外部资源包，未提交给 AI 改写，也未替换整合包中已有的译文。\n");
     out.push_str("本程序与 CFPAOrg 无隶属关系。\n");
     out
+}
+
+fn encode_legacy_lang(map: &BTreeMap<String, String>) -> Vec<u8> {
+    let mut out = String::new();
+    for (key, value) in map {
+        out.push_str(key);
+        out.push('=');
+        out.push_str(
+            &value
+                .replace("\r\n", "\\n")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r"),
+        );
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn encode_json_lang(map: &BTreeMap<String, String>) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(map)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// 从扫描根路径推断整合包名称（目录名或压缩包文件名）。
+fn modpack_display_name(result: &ScanResult) -> String {
+    let root = Path::new(&result.root);
+    let raw = if root.is_dir() {
+        root.file_name()
+    } else {
+        root.file_stem()
+    };
+    raw.and_then(|s| s.to_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "整合包".to_string())
+}
+
+/// 推断整体汉化资源包应使用的 Minecraft 版本（如 "1.19.2"）。
+/// 优先使用扫描得到的整合包版本，其次取内容包元数据里最常见的版本，再退回设置或默认值。
+fn merged_mc_version(
+    result: &ScanResult,
+    packages: &[&ContentPackage],
+    settings: &AppSettings,
+) -> String {
+    if let Some(version) = result
+        .detected_mc_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return version.to_string();
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for package in packages {
+        if let Some(version) = package
+            .mc_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            *counts.entry(version).or_default() += 1;
+        }
+    }
+    if let Some((version, _)) = counts.into_iter().max_by_key(|(_, count)| *count) {
+        return version.to_string();
+    }
+    let configured = settings.mc_version.trim();
+    if !configured.is_empty() && configured != "自动检测" {
+        return configured.to_string();
+    }
+    "1.20.1".to_string()
 }
 
 fn write_zip(path: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {

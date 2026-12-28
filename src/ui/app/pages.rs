@@ -219,7 +219,7 @@ impl WorkshopApp {
                 ui.horizontal_wrapped(|ui| {
                     let kinds = [
                         (ContentKind::Mod, "Forge / Fabric / NeoForge / Quilt · 1.12.2 至最新版"),
-                        (ContentKind::ResourcePack, "原版与整合包语言资源，自动合并后导出"),
+                        (ContentKind::ResourcePack, "原版与整合包语言资源，导出全部时合并为整体资源包"),
                         (ContentKind::ShaderPack, "光影包配置与说明文本识别"),
                         (ContentKind::QuestBook, "FTB Quests / Better Questing · 确认后备份并写回"),
                         (ContentKind::KubeJs, "脚本字面量中的玩家可见文本"),
@@ -268,7 +268,7 @@ impl WorkshopApp {
                             ("01", "扫描与术语复用", "识别内容包与文本格式，先用本地术语库直接匹配"),
                             ("02", "AI 草稿与人工审核", "云端或本地模型批量翻译，再在工作台逐条修改"),
                             ("03", "术语沉淀", "审核通过的译文可一键进入 SQLite 术语库"),
-                            ("04", "导出或写回", "模组导出汉化资源包；任务书确认后先备份再写回"),
+                            ("04", "导出或写回", "导出全部时合并为单个整体汉化资源包；任务书确认后先备份再写回"),
                         ] {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(255.0, 72.0),
@@ -744,7 +744,7 @@ impl WorkshopApp {
             self.export_packages(vec![pkg_id.clone()]);
         }
         if do_export_all {
-            self.export_packages(Vec::new());
+            self.export_all_merged();
         }
         if do_writeback {
             self.open_writeback_plan();
@@ -1630,6 +1630,36 @@ impl WorkshopApp {
         }
     }
 
+    /// 「导出全部」：把整合包内所有已汉化词条合并导出为一个对应当前整合包版本的整体汉化资源包 zip。
+    fn export_all_merged(&mut self) {
+        let Some(scan) = self.scan.as_ref() else {
+            self.toast("请先扫描整合包或目录", ToastKind::Warning);
+            return;
+        };
+        let out_dir = self.db.exports_dir();
+        match exporter::export_merged_pack(scan, &[], &self.settings, &out_dir) {
+            Ok(report) => {
+                if report.archives.is_empty() {
+                    self.toast(
+                        "没有可导出的译文；模组内容需要先翻译或复用术语",
+                        ToastKind::Warning,
+                    );
+                } else if let Some(archive) = report.archives.first() {
+                    let version = archive.mc_version.as_deref().unwrap_or("未知版本");
+                    self.toast(
+                        format!(
+                            "已导出整合包整体汉化资源包（Minecraft {}，合并 {} 个内容包），共 {} 个条目",
+                            version, archive.merged_packages, report.total_entries
+                        ),
+                        ToastKind::Success,
+                    );
+                }
+                self.export_report = Some(report);
+            }
+            Err(err) => self.toast(format!("导出失败：{err:#}"), ToastKind::Error),
+        }
+    }
+
     pub(super) fn show_modals(&mut self, ctx: &egui::Context) {
         self.modal_glossary_editor(ctx);
         self.modal_csv_preview(ctx);
@@ -2334,12 +2364,35 @@ impl WorkshopApp {
             .default_width(680.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+                let merged_archive = report
+                    .archives
+                    .iter()
+                    .find(|archive| archive.mc_version.is_some());
                 if report.archives.is_empty() {
                     ui.label(
                         RichText::new("本次没有生成汉化资源包")
                             .size(15.0)
                             .strong()
                             .color(p.warning),
+                    );
+                } else if let Some(merged) = merged_archive {
+                    ui.label(
+                        RichText::new(format!(
+                            "已生成 1 个整合包整体汉化资源包（Minecraft {}，合并 {} 个内容包），共 {} 个语言条目",
+                            merged.mc_version.as_deref().unwrap_or("未知版本"),
+                            merged.merged_packages,
+                            report.total_entries
+                        ))
+                        .size(13.5)
+                        .color(p.text),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "把所有已汉化词条合并进同一个 zip，pack_format 已按整合包 Minecraft 版本生成；放入 resourcepacks 目录并在游戏中启用即可。任务书、KubeJS 等非语言文件请使用「写回原文件」。",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
                     );
                 } else {
                     ui.label(
@@ -2370,6 +2423,15 @@ impl WorkshopApp {
                                         .strong()
                                         .color(p.text),
                                     );
+                                    if let Some(version) = archive.mc_version.as_deref() {
+                                        pill(ui, &t, &format!("Minecraft {}", version), p.secondary);
+                                        pill(
+                                            ui,
+                                            &t,
+                                            &format!("合并 {} 个内容包", archive.merged_packages),
+                                            p.accent_hover,
+                                        );
+                                    }
                                     pill(ui, &t, &format!("{} 条", archive.entries), p.success);
                                 });
                                 ui.add(
@@ -4041,7 +4103,7 @@ impl WorkshopApp {
                     if ui
                         .checkbox(
                             &mut self.settings.export_approved_only,
-                            "导出汉化资源包时只包含已通过审核的译文",
+                            "导出当前包时只包含已通过审核的译文；「导出全部」始终包含全部已汉化词条",
                         )
                         .changed()
                     {
@@ -4364,6 +4426,10 @@ impl WorkshopApp {
                                 "外部汉化复用",
                                 "导入 CFPA 等开源汉化资源包，按命名空间 + 键复用已有译文，命中内容不提交 AI；导出时附带署名与许可。",
                             ),
+                            (
+                                "整体汉化资源包",
+                                "「导出全部」把整合包内所有已汉化词条合并为单个资源包 zip，pack_format 依据整合包 Minecraft 版本自动匹配，不再每个模组各导出一份。",
+                            ),
                         ] {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(300.0, 86.0),
@@ -4432,7 +4498,7 @@ impl WorkshopApp {
                     );
                     ui.label(
                         RichText::new(
-                            "· 任务书写回前会生成带时间戳的备份，并校验写回后的结构；模组译文导出为可直接加载的汉化资源包 zip。",
+                            "· 任务书写回前会生成带时间戳的备份，并校验写回后的结构；「导出全部」把整合包内所有已汉化语言词条合并为单个整体汉化资源包 zip，文件名与 pack.mcmeta 的 pack_format 均按整合包 Minecraft 版本生成（如 1.19.2 → pack_format 9）；「导出当前包」仍可单独导出某个内容包。",
                         )
                         .size(11.5)
                         .color(p.text_muted),
@@ -4509,7 +4575,7 @@ impl WorkshopApp {
                     );
                     ui.label(
                         RichText::new(
-                            "· 导出的资源包若包含外部复用译文，zip 内会附带 CREDITS.txt，caimeng_manifest.json 也会记录署名与许可信息；复用内容不提交给 AI，且不会覆盖已有译文。",
+                            "· 导出的资源包（包括合并后的整体资源包或是单个内容包）若包含外部复用译文，zip 内会附带 CREDITS.txt，caimeng_manifest.json 也会记录署名与许可信息；复用内容不提交给 AI，且不会覆盖已有译文。",
                         )
                         .size(11.5)
                         .color(p.text_muted),

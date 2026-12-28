@@ -632,3 +632,248 @@ fn external_pack_reuse_skips_ai_and_exports_credits_and_license() {
         .contains("CC BY-NC-SA 4.0"));
     assert_eq!(manifest["credits"].as_str().unwrap().contains("CREDITS.txt"), true);
 }
+
+#[test]
+fn export_all_merges_every_translated_entry_into_one_versioned_resource_pack() {
+    let tmp = TempDir::new("merged");
+    let root = tmp.path().join("ColorDreamPack");
+    fs::create_dir_all(&root).unwrap();
+
+    // 两个 1.19.2 模组；alpha 自带一份旧 zh_cn 底稿，两个模组都含 shared 命名空间（用于验证同路径合并与冲突提示）
+    make_zip(
+        &root.join("mods/alpha.jar"),
+        &[
+            (
+                "META-INF/mods.toml",
+                "modLoader=\"javafml\"\n[[mods]]\nmodId=\"alpha\"\nversion=\"2.0\"\ndisplayName=\"Alpha Tech\"\n[[dependencies.alpha]]\nmodId=\"minecraft\"\nversionRange=\"[1.19.2,1.19.3)\"\n",
+            ),
+            (
+                "assets/alpha/lang/en_us.json",
+                r#"{"item.alpha.sword":"Alpha Sword","item.alpha.draft":"Draft Item","item.alpha.skip":"Skip Me"}"#,
+            ),
+            (
+                "assets/alpha/lang/zh_cn.json",
+                r#"{"item.alpha.sword":"阿尔法剑（原译）","item.alpha.legacy":"旧底稿"}"#,
+            ),
+            (
+                "assets/shared/lang/en_us.json",
+                r#"{"shared.title":"Shared Title","shared.common":"Common Alpha"}"#,
+            ),
+        ],
+    );
+    make_zip(
+        &root.join("mods/beta.jar"),
+        &[
+            (
+                "META-INF/mods.toml",
+                "modLoader=\"javafml\"\n[[mods]]\nmodId=\"beta\"\nversion=\"1.4\"\ndisplayName=\"Beta Magic\"\n[[dependencies.beta]]\nmodId=\"minecraft\"\nversionRange=\"[1.19.2,1.19.3)\"\n",
+            ),
+            (
+                "assets/beta/lang/en_us.json",
+                r#"{"item.beta.gem":"Beta Gem","item.beta.glossary":"Glossary Term"}"#,
+            ),
+            (
+                "assets/shared/lang/en_us.json",
+                r#"{"shared.common":"Common Beta"}"#,
+            ),
+        ],
+    );
+
+    let mut result = scan_path(&root, &ScanOptions::default()).unwrap();
+    assert_eq!(result.detected_mc_version.as_deref(), Some("1.19.2"));
+    assert_eq!(result.packages.len(), 2, "应识别出两个模组内容包");
+
+    // 混合状态：已审核、已修改（未审核草稿）、术语复用、外部复用、跳过；验证「导出全部」包含全部已汉化词条
+    let mut skipped_seen = false;
+    for pkg in &mut result.packages {
+        for unit in &mut pkg.units {
+            match unit.key.as_str() {
+                "item.alpha.sword" => {
+                    unit.target = "阿尔法之剑".to_string();
+                    unit.status = TranslationStatus::Approved;
+                }
+                "item.alpha.draft" => {
+                    unit.target = "草稿物品".to_string();
+                    unit.status = TranslationStatus::Edited;
+                }
+                "item.alpha.skip" => {
+                    unit.target = String::new();
+                    unit.status = TranslationStatus::Skipped;
+                    skipped_seen = true;
+                }
+                "shared.title" => {
+                    unit.target = "共享标题".to_string();
+                    unit.status = TranslationStatus::GlossaryReused;
+                    unit.glossary_reused = true;
+                }
+                "shared.common" => {
+                    unit.target = if unit.source.contains("Alpha") {
+                        "通用（Alpha）".to_string()
+                    } else {
+                        "通用（Beta）".to_string()
+                    };
+                    unit.status = TranslationStatus::Approved;
+                }
+                "item.beta.gem" => {
+                    unit.target = "贝塔宝石".to_string();
+                    unit.status = TranslationStatus::AiDraft;
+                }
+                "item.beta.glossary" => {
+                    unit.target = "术语（外部）".to_string();
+                    unit.status = TranslationStatus::ExternalReused;
+                    unit.note =
+                        "复用自 CFPAOrg/Minecraft-Mod-Language-Package 的 zh_cn".to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(skipped_seen, "应存在被跳过的词条用于验证不导出");
+
+    let mut settings = AppSettings::default();
+    // 即使开启“仅导出已通过审核的译文”，「导出全部」也必须包含全部已汉化词条（草稿、已修改、复用等）
+    settings.export_approved_only = true;
+
+    // ---------- 导出全部：单个整体汉化资源包 ----------
+    let out = tmp.path().join("exports-merged");
+    let report = exporter::export_merged_pack(&result, &[], &settings, &out).unwrap();
+
+    assert_eq!(report.archives.len(), 1, "导出全部只能生成一个整体资源包");
+    let archive = &report.archives[0];
+    assert_eq!(archive.mc_version.as_deref(), Some("1.19.2"));
+    assert_eq!(archive.merged_packages, 2);
+    assert_eq!(report.total_entries, 7, "应导出全部 7 条已汉化词条（跳过未译）");
+    assert_eq!(
+        fs::read_dir(&out).unwrap().count(),
+        1,
+        "导出目录只应有一个整体资源包 zip，而不是每个模组一份"
+    );
+    let file_name = archive
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(
+        file_name.contains("1.19.2"),
+        "整体资源包文件名应包含整合包版本: {file_name}"
+    );
+    assert!(
+        file_name.ends_with("-zh_cn.zip"),
+        "整体资源包文件名应包含目标语言: {file_name}"
+    );
+
+    // pack.mcmeta 按 1.19.2 → pack_format 9
+    let meta: serde_json::Value =
+        serde_json::from_str(&zip_text(&archive.path, "pack.mcmeta")).unwrap();
+    assert_eq!(meta["pack"]["pack_format"], 9);
+    assert!(meta["pack"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("1.19.2"));
+
+    // 所有已汉化词条都在同一个 zip 里；已跳过的词条不会出现
+    let alpha_lang: serde_json::Value = serde_json::from_str(&zip_text(
+        &archive.path,
+        "assets/alpha/lang/zh_cn.json",
+    ))
+    .unwrap();
+    assert_eq!(alpha_lang["item.alpha.sword"], "阿尔法之剑");
+    assert_eq!(alpha_lang["item.alpha.draft"], "草稿物品");
+    assert_eq!(alpha_lang["item.alpha.legacy"], "旧底稿");
+    assert!(alpha_lang.get("item.alpha.skip").is_none());
+
+    let beta_lang: serde_json::Value = serde_json::from_str(&zip_text(
+        &archive.path,
+        "assets/beta/lang/zh_cn.json",
+    ))
+    .unwrap();
+    assert_eq!(beta_lang["item.beta.gem"], "贝塔宝石");
+    assert_eq!(beta_lang["item.beta.glossary"], "术语（外部）");
+
+    // 同一命名空间的 zh_cn.json 合并为一份；同名同键冲突保留后扫描到的内容包译文并提示
+    let shared_lang: serde_json::Value = serde_json::from_str(&zip_text(
+        &archive.path,
+        "assets/shared/lang/zh_cn.json",
+    ))
+    .unwrap();
+    assert_eq!(shared_lang["shared.title"], "共享标题");
+    let last_shared_target = result
+        .packages
+        .iter()
+        .rev()
+        .flat_map(|p| p.units.iter())
+        .find(|u| u.key == "shared.common")
+        .map(|u| u.target.clone())
+        .unwrap();
+    assert_eq!(shared_lang["shared.common"], last_shared_target.as_str());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 处") && w.contains("译文冲突")),
+        "应提示合并冲突: {:?}",
+        report.warnings
+    );
+
+    // manifest 记录合并信息、版本与外部复用署名/许可
+    let manifest: serde_json::Value = serde_json::from_str(&zip_text(
+        &archive.path,
+        "caimeng_manifest.json",
+    ))
+    .unwrap();
+    assert_eq!(manifest["merged"], true);
+    assert_eq!(manifest["kind"], "整合包整体汉化资源包");
+    assert_eq!(manifest["mc_version"], "1.19.2");
+    assert_eq!(manifest["pack_format"], 9);
+    assert_eq!(manifest["merged_packages"], 2);
+    assert_eq!(manifest["entries"], 7);
+    let packages = manifest["packages"].as_array().unwrap();
+    assert_eq!(packages.len(), 2);
+    assert!(packages.iter().any(|p| p.as_str() == Some("Alpha Tech")));
+    assert!(packages.iter().any(|p| p.as_str() == Some("Beta Magic")));
+    assert_eq!(manifest["external_reused_entries"], 1);
+    assert_eq!(manifest["cfpa_license"], "CC BY-NC-SA 4.0");
+    assert!(manifest["cfpa_attribution"]
+        .as_str()
+        .unwrap()
+        .contains("CFPA"));
+    assert!(manifest["license"]
+        .as_str()
+        .unwrap()
+        .contains("CC BY-NC-SA 4.0"));
+
+    let credits = zip_text(&archive.path, "CREDITS.txt");
+    assert!(credits.contains("CFPAOrg/Minecraft-Mod-Language-Package"));
+    assert!(credits.contains("CC BY-NC-SA 4.0"));
+    assert!(credits.contains("https://creativecommons.org/licenses/by-nc-sa/4.0/"));
+
+    // 即使扫描结果没有整体版本，也能从内容包元数据推断出 1.19.2
+    let mut no_detected = result.clone();
+    no_detected.detected_mc_version = None;
+    let out_fallback = tmp.path().join("exports-fallback");
+    let fallback =
+        exporter::export_merged_pack(&no_detected, &[], &settings, &out_fallback).unwrap();
+    assert_eq!(fallback.archives.len(), 1);
+    assert_eq!(fallback.archives[0].mc_version.as_deref(), Some("1.19.2"));
+    let meta_fallback: serde_json::Value = serde_json::from_str(&zip_text(
+        &fallback.archives[0].path,
+        "pack.mcmeta",
+    ))
+    .unwrap();
+    assert_eq!(meta_fallback["pack"]["pack_format"], 9);
+
+    // ---------- 导出当前包：保留原有单包导出行为，并继续遵守“仅已审核”设置 ----------
+    let out_single = tmp.path().join("exports-single");
+    let single = exporter::export_packages(&result, &[], &settings, &out_single).unwrap();
+    assert_eq!(single.archives.len(), 2, "单包导出仍为每个内容包一份资源包");
+    for archive in &single.archives {
+        assert!(archive.mc_version.is_none());
+        assert_eq!(archive.merged_packages, 0);
+    }
+    assert_eq!(
+        single.total_entries, 3,
+        "单包导出在“仅已审核”设置下只包含 3 条已审核译文"
+    );
+    assert_eq!(fs::read_dir(&out_single).unwrap().count(), 2);
+}

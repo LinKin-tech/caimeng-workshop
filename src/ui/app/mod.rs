@@ -66,7 +66,7 @@ impl Page {
     pub(super) fn subtitle(self) -> &'static str {
         match self {
             Page::Overview => "选择整合包或目录，开始一次可审核、可回滚的本地化流程",
-            Page::Workbench => "对照原文、审核译文，并将结果导出为资源包或写回任务书",
+            Page::Workbench => "对照原文、审核译文，并将结果合并导出为整体汉化资源包或写回任务书",
             Page::Glossary => "翻译前复用本地术语与外部汉化资源包；按分类筛选并维护本地 SQLite 术语",
             Page::Prompts => "为每类内容定制 AI 的角色、语气与领域规则",
             Page::Skills => "启用、编辑、导入或重置可复用的翻译技能",

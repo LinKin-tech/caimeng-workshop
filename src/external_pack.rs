@@ -675,7 +675,7 @@ pub fn import_into_data_dir(
 /// 获取 CFPAOrg/Minecraft-Mod-Language-Package 的最新 GitHub Release 及资产列表。
 pub fn fetch_cfpa_latest_release() -> Result<CfpaRelease> {
     let response = ureq::get(CFPA_RELEASES_API)
-        .set("User-Agent", "caimeng-workshop/1.2")
+        .set("User-Agent", "caimeng-workshop/1.3")
         .set("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(30))
         .call()
@@ -754,7 +754,7 @@ pub fn download_file(url: &str, destination: &Path) -> Result<()> {
             .with_context(|| format!("无法创建下载目录 {}", parent.display()))?;
     }
     let response = ureq::get(url)
-        .set("User-Agent", "caimeng-workshop/1.2")
+        .set("User-Agent", "caimeng-workshop/1.3")
         .timeout(Duration::from_secs(180))
         .call()
         .map_err(|err| anyhow!("下载失败：{err}"))?;

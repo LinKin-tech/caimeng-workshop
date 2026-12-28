@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const APP_NAME: &str = "彩梦汉化工坊";
-pub const APP_VERSION: &str = "v1.2";
+pub const APP_VERSION: &str = "v1.3";
 pub const APP_TAGLINE: &str = "Minecraft 整合包汉化工作台";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]

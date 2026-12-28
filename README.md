@@ -4,7 +4,7 @@
 
 彩梦汉化工坊是一款使用 **Rust** 编写的跨平台桌面应用（Windows / Linux），面向 Minecraft 整合包汉化场景：从扫描、术语复用、AI 翻译、人工审核，到任务书写回与汉化资源包导出，一站式完成整个汉化流程。界面为完全原创设计，内置 6 套可实时切换的主题风格。
 
-> 当前状态：v1.3 已完成开发、构建与发布；源码托管于 [GitHub 仓库](https://github.com/LinKin-tech/caimeng-workshop)（当前为私有仓库）。
+> 当前状态：v1.3 已完成开发、构建与发布；源码托管于 [GitHub 仓库](https://github.com/LinKin-tech/caimeng-workshop)
 
 ---
 

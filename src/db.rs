@@ -419,10 +419,14 @@ impl Database {
 
     pub fn external_entries_for_reuse(&self, source_lang: &str) -> Result<Vec<ExternalEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT namespace, key, source_lang, target, source_text, pack_id, pack_name
-             FROM external_entries WHERE lower(source_lang) = lower(?1)",
+            "SELECT e.namespace, e.key, e.source_lang, e.target, e.source_text, e.pack_id, e.pack_name,
+                    COALESCE(p.kind, '')
+             FROM external_entries e
+             LEFT JOIN external_packs p ON p.id = e.pack_id
+             WHERE lower(e.source_lang) = lower(?1)",
         )?;
         let rows = stmt.query_map(params![source_lang], |row| {
+            let kind: String = row.get(7)?;
             Ok(ExternalEntry {
                 namespace: row.get(0)?,
                 key: row.get(1)?,
@@ -431,6 +435,7 @@ impl Database {
                 source_text: row.get(4)?,
                 pack_id: row.get(5)?,
                 pack_name: row.get(6)?,
+                is_cfpa: kind.to_ascii_lowercase().contains("cfpa"),
             })
         })?;
         let mut entries = Vec::new();

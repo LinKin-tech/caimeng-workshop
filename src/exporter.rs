@@ -1,5 +1,6 @@
 use crate::external_pack::{
-    CFPA_ATTRIBUTION, CFPA_LICENSE, CFPA_LICENSE_URL, CFPA_REPO_URL, LOCAL_ATTRIBUTION,
+    CFPA_ATTRIBUTION, CFPA_CONTRIBUTORS_URL, CFPA_LICENSE, CFPA_LICENSE_FILE, CFPA_LICENSE_TEXT,
+    CFPA_LICENSE_URL, CFPA_REPO_URL, LOCAL_ATTRIBUTION,
 };
 use crate::model::{
     AppSettings, ContentKind, ContentPackage, ScanResult, TranslationStatus, TranslationUnit,
@@ -15,6 +16,32 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const CFPA_LICENSE_MANIFEST_VALUE: &str = "CC BY-NC-SA 4.0（适用于复用自 CFPAOrg/Minecraft-Mod-Language-Package 的译文及其改编部分；如本资源包整体构成改编，则整体适用；其他外部复用内容遵循各自原许可证）";
+const CFPA_SHAREALIKE_NOTICE: &str = "相同方式共享：本资源包中复用自 CFPAOrg/Minecraft-Mod-Language-Package 的译文，以及对其合并、整理或格式转换形成的改编部分，按 CC BY-NC-SA 4.0 提供；如本资源包整体构成对上述内容的改编，则整体亦按 CC BY-NC-SA 4.0 提供。";
+const CFPA_NONCOMMERCIAL_NOTICE: &str = "非商业性使用：上述 CFPA 内容仅限非商业目的使用；不得将其用于商业目的，也不得施加法律条款或技术措施限制他人行使许可权利。";
+const CFPA_MODIFICATION_NOTICE: &str = "修改说明：本程序对 CFPA 仓库内容进行了筛选、按命名空间与语言键整理合并，并可能进行了语言文件格式转换；复用译文文本未由本程序 AI 改写。";
+const CFPA_WARRANTY_NOTICE: &str = "免责声明：相关 CFPA 内容按“现状”提供，不附带任何明示或默示的担保；完整免责声明与许可条款见随包 LICENSE-CFPA.txt。";
+
+fn apply_cfpa_manifest_metadata(manifest: &mut Value) {
+    manifest["cfpa_attribution"] = json!(CFPA_ATTRIBUTION);
+    manifest["cfpa_repo"] = json!(CFPA_REPO_URL);
+    manifest["cfpa_contributors"] = json!(CFPA_CONTRIBUTORS_URL);
+    manifest["cfpa_license"] = json!(CFPA_LICENSE);
+    manifest["cfpa_license_url"] = json!(CFPA_LICENSE_URL);
+    manifest["cfpa_license_file"] = json!(CFPA_LICENSE_FILE);
+    manifest["cfpa_sharealike_notice"] = json!(CFPA_SHAREALIKE_NOTICE);
+    manifest["cfpa_noncommercial_notice"] = json!(CFPA_NONCOMMERCIAL_NOTICE);
+    manifest["cfpa_modification_notice"] = json!(CFPA_MODIFICATION_NOTICE);
+    manifest["cfpa_warranty_disclaimer"] = json!(CFPA_WARRANTY_NOTICE);
+}
+
+fn push_cfpa_license_file(files: &mut Vec<(String, Vec<u8>)>) {
+    files.push((
+        CFPA_LICENSE_FILE.to_string(),
+        CFPA_LICENSE_TEXT.as_bytes().to_vec(),
+    ));
+}
 
 #[derive(Clone, Debug)]
 pub struct ExportArchive {
@@ -174,18 +201,15 @@ pub fn export_packages(
         if external_reused > 0 {
             manifest["external_reused_entries"] = json!(external_reused);
             manifest["credits"] = json!(
-                "本资源包包含复用自外部开源汉化资源包的译文，署名与许可全文见压缩包内 CREDITS.txt。"
+                "本资源包包含复用自外部汉化资源包的译文；署名、修改说明与许可信息见压缩包内 CREDITS.txt；如含 CFPA 内容，另附 LICENSE-CFPA.txt 许可全文。"
             );
             manifest["license"] = json!(if cfpa_reused > 0 {
-                "外部复用内容遵循原资源包许可证；其中来自 CFPA 的内容遵循 CC BY-NC-SA 4.0"
+                CFPA_LICENSE_MANIFEST_VALUE
             } else {
                 "外部复用内容遵循原资源包许可证，详见 CREDITS.txt"
             });
             if cfpa_reused > 0 {
-                manifest["cfpa_attribution"] = json!(CFPA_ATTRIBUTION);
-                manifest["cfpa_repo"] = json!(CFPA_REPO_URL);
-                manifest["cfpa_license"] = json!(CFPA_LICENSE);
-                manifest["cfpa_license_url"] = json!(CFPA_LICENSE_URL);
+                apply_cfpa_manifest_metadata(&mut manifest);
             }
             files.push((
                 "CREDITS.txt".to_string(),
@@ -197,6 +221,9 @@ pub fn export_packages(
                 )
                 .into_bytes(),
             ));
+            if cfpa_reused > 0 {
+                push_cfpa_license_file(&mut files);
+            }
         }
         files.push((
             "caimeng_manifest.json".to_string(),
@@ -374,18 +401,15 @@ pub fn export_merged_pack(
     if external_reused > 0 {
         manifest["external_reused_entries"] = json!(external_reused);
         manifest["credits"] = json!(
-            "本资源包包含复用自外部开源汉化资源包的译文，署名与许可全文见压缩包内 CREDITS.txt。"
+            "本资源包包含复用自外部汉化资源包的译文；署名、修改说明与许可信息见压缩包内 CREDITS.txt；如含 CFPA 内容，另附 LICENSE-CFPA.txt 许可全文。"
         );
         manifest["license"] = json!(if cfpa_reused > 0 {
-            "外部复用内容遵循原资源包许可证；其中来自 CFPA 的内容遵循 CC BY-NC-SA 4.0"
+            CFPA_LICENSE_MANIFEST_VALUE
         } else {
             "外部复用内容遵循原资源包许可证，详见 CREDITS.txt"
         });
         if cfpa_reused > 0 {
-            manifest["cfpa_attribution"] = json!(CFPA_ATTRIBUTION);
-            manifest["cfpa_repo"] = json!(CFPA_REPO_URL);
-            manifest["cfpa_license"] = json!(CFPA_LICENSE);
-            manifest["cfpa_license_url"] = json!(CFPA_LICENSE_URL);
+            apply_cfpa_manifest_metadata(&mut manifest);
         }
         files.push((
             "CREDITS.txt".to_string(),
@@ -399,6 +423,9 @@ pub fn export_merged_pack(
             )
             .into_bytes(),
         ));
+        if cfpa_reused > 0 {
+            push_cfpa_license_file(&mut files);
+        }
     }
     files.push((
         "caimeng_manifest.json".to_string(),
@@ -433,26 +460,43 @@ fn build_credits(package: &str, generated_at: &str, external_reused: usize, cfpa
     out.push_str(&format!("内容包：{package}\n"));
     out.push_str(&format!("导出时间：{generated_at}\n"));
     out.push_str(&format!(
-        "本资源包包含 {external_reused} 条复用自外部开源汉化资源包的译文。\n"
+        "本资源包包含 {external_reused} 条复用自外部汉化资源包的译文。\n"
     ));
     if cfpa_reused > 0 {
-        out.push_str("\n【CFPA 开源项目致谢】\n");
-        out.push_str(&format!("其中 {cfpa_reused} 条来自 CFPAOrg 的开源汉化项目。\n"));
+        out.push_str("\n【CFPAOrg 开源项目致谢与许可】\n");
+        out.push_str(&format!(
+            "其中 {cfpa_reused} 条复用自 CFPAOrg/Minecraft-Mod-Language-Package。\n"
+        ));
         out.push_str(CFPA_ATTRIBUTION);
         out.push('\n');
         out.push_str(&format!("项目地址：{CFPA_REPO_URL}\n"));
+        out.push_str(&format!("贡献者页面：{CFPA_CONTRIBUTORS_URL}\n"));
         out.push_str(&format!("许可协议：{CFPA_LICENSE}\n"));
-        out.push_str(&format!("许可全文：{CFPA_LICENSE_URL}\n"));
+        out.push_str(&format!("许可链接：{CFPA_LICENSE_URL}\n"));
+        out.push_str(&format!(
+            "许可全文：随包附带的 {CFPA_LICENSE_FILE}（CC BY-NC-SA 4.0 完整协议文本）\n"
+        ));
+        out.push_str(CFPA_SHAREALIKE_NOTICE);
+        out.push('\n');
+        out.push_str(CFPA_NONCOMMERCIAL_NOTICE);
+        out.push('\n');
+        out.push_str(CFPA_MODIFICATION_NOTICE);
+        out.push('\n');
+        out.push_str(CFPA_WARRANTY_NOTICE);
+        out.push('\n');
         out.push_str(
-            "提示：CC BY-NC-SA 4.0 要求署名、非商业性使用与相同方式共享；再分发或改编这些内容时，请保留本致谢与许可声明。\n",
+            "再分发或改编这些内容时，请保留本致谢、LICENSE-CFPA.txt 与许可链接，注明修改，并继续按 CC BY-NC-SA 4.0 相同方式共享。\n",
         );
+        out.push_str("本程序与 CFPAOrg 无隶属关系。\n");
     }
-    out.push_str("\n【本地导入的外部资源包】\n");
-    out.push_str(LOCAL_ATTRIBUTION);
-    out.push('\n');
-    out.push_str("\n【说明】\n");
+    if external_reused > cfpa_reused {
+        out.push_str("\n【其他本地导入的外部资源包】\n");
+        out.push_str(LOCAL_ATTRIBUTION);
+        out.push('\n');
+        out.push_str("这些内容遵循各自原资源包的许可证与署名要求，本程序不改变其原有许可。\n");
+    }
+    out.push_str("\n【处理说明】\n");
     out.push_str("复用内容按「命名空间 + 语言键」直接取自外部资源包，未提交给 AI 改写，也未替换整合包中已有的译文。\n");
-    out.push_str("本程序与 CFPAOrg 无隶属关系。\n");
     out
 }
 

@@ -21,11 +21,17 @@ pub const CFPA_REPO_URL: &str =
     "https://github.com/CFPAOrg/Minecraft-Mod-Language-Package";
 pub const CFPA_LICENSE: &str = "CC BY-NC-SA 4.0";
 pub const CFPA_LICENSE_URL: &str = "https://creativecommons.org/licenses/by-nc-sa/4.0/";
+pub const CFPA_LICENSE_FILE: &str = "LICENSE-CFPA.txt";
+pub const CFPA_CONTRIBUTORS_URL: &str =
+    "https://github.com/CFPAOrg/Minecraft-Mod-Language-Package/graphs/contributors";
+/// CFPA 原仓库 LICENSE 全文，随含 CFPA 译文的导出资源包一并分发。
+pub const CFPA_LICENSE_TEXT: &str =
+    include_str!("../assets/licenses/CC-BY-NC-SA-4.0.txt");
 pub const CFPA_RELEASES_API: &str =
     "https://api.github.com/repos/CFPAOrg/Minecraft-Mod-Language-Package/releases/latest";
 
 /// 程序页脚、关于页和资源包 CREDITS 中统一使用的致谢文案。
-pub const CFPA_ATTRIBUTION: &str = "外部汉化复用内容来自开源项目 CFPAOrg/Minecraft-Mod-Language-Package（Minecraft 模组汉化万用包），感谢 CFPA 团队及全体开源译者的奉献；相关内容依据 CC BY-NC-SA 4.0 许可使用，本项目与 CFPA 无隶属关系。";
+pub const CFPA_ATTRIBUTION: &str = "外部汉化复用内容来自 CFPAOrg/Minecraft-Mod-Language-Package（Minecraft 模组汉化万用包），感谢 CFPAOrg 及全体贡献者、译者的奉献；相关内容依据 CC BY-NC-SA 4.0 许可使用，本项目与 CFPAOrg 无隶属关系。";
 
 pub const LOCAL_ATTRIBUTION: &str = "本地导入的外部汉化资源包；请遵循原资源包随附的许可证与署名要求，感谢原作者的奉献。";
 pub const LOCAL_LICENSE: &str = "遵循原资源包许可证";
@@ -53,6 +59,8 @@ pub struct ExternalEntry {
     pub source_text: String,
     pub pack_id: String,
     pub pack_name: String,
+    /// 该条目是否来自 CFPA 资源包（用于导出时保留完整署名与许可）。
+    pub is_cfpa: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -229,6 +237,7 @@ pub fn import_and_store(
             source_text: parsed_entry.source_text,
             pack_id: id.clone(),
             pack_name: source.name.clone(),
+            is_cfpa,
         });
     }
     db.replace_external_pack(&source, &entries)?;
@@ -655,7 +664,14 @@ pub fn apply_external_reuse(result: &mut ScanResult, entries: &[ExternalEntry]) 
             unit.target = entry.target.clone();
             unit.status = TranslationStatus::ExternalReused;
             unit.glossary_reused = false;
-            unit.note = format!("外部汉化复用 · {} · {}", entry.pack_name, entry.pack_id);
+            unit.note = if entry.is_cfpa {
+                format!(
+                    "外部汉化复用 · CFPA · {} · {}",
+                    entry.pack_name, entry.pack_id
+                )
+            } else {
+                format!("外部汉化复用 · {} · {}", entry.pack_name, entry.pack_id)
+            };
             reused += 1;
         }
     }
@@ -675,7 +691,7 @@ pub fn import_into_data_dir(
 /// 获取 CFPAOrg/Minecraft-Mod-Language-Package 的最新 GitHub Release 及资产列表。
 pub fn fetch_cfpa_latest_release() -> Result<CfpaRelease> {
     let response = ureq::get(CFPA_RELEASES_API)
-        .set("User-Agent", "caimeng-workshop/1.3")
+        .set("User-Agent", "caimeng-workshop/1.3.1")
         .set("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(30))
         .call()
@@ -754,7 +770,7 @@ pub fn download_file(url: &str, destination: &Path) -> Result<()> {
             .with_context(|| format!("无法创建下载目录 {}", parent.display()))?;
     }
     let response = ureq::get(url)
-        .set("User-Agent", "caimeng-workshop/1.3")
+        .set("User-Agent", "caimeng-workshop/1.3.1")
         .timeout(Duration::from_secs(180))
         .call()
         .map_err(|err| anyhow!("下载失败：{err}"))?;
@@ -866,6 +882,7 @@ mod tests {
         assert!(report.source.attribution.contains("CFPA"));
 
         let entries = db.external_entries_for_reuse("en_us").unwrap();
+        assert!(entries.iter().all(|entry| entry.is_cfpa));
         let mut result = ScanResult::default();
         result.packages.push(ContentPackage {
             id: "pkg".to_string(),

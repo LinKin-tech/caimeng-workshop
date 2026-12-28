@@ -551,6 +551,7 @@ fn external_pack_reuse_skips_ai_and_exports_credits_and_license() {
 
     let entries = db.external_entries_for_reuse("en_us").unwrap();
     assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|entry| entry.is_cfpa));
 
     let mut result = scan_path(&root, &ScanOptions::default()).unwrap();
     let reused = apply_external_reuse(&mut result, &entries);
@@ -617,11 +618,27 @@ fn external_pack_reuse_skips_ai_and_exports_credits_and_license() {
     assert!(credits.contains("CFPAOrg/Minecraft-Mod-Language-Package"));
     assert!(credits.contains("CC BY-NC-SA 4.0"));
     assert!(credits.contains("https://creativecommons.org/licenses/by-nc-sa/4.0/"));
+    assert!(credits.contains("贡献者页面"));
+    assert!(credits.contains("https://github.com/CFPAOrg/Minecraft-Mod-Language-Package/graphs/contributors"));
+    assert!(credits.contains("LICENSE-CFPA.txt"));
+    assert!(credits.contains("相同方式共享"));
+    assert!(credits.contains("非商业性使用"));
+    assert!(credits.contains("修改说明"));
+    assert!(credits.contains("免责声明"));
+
+    let cfpa_license_text = zip_text(archive_path, "LICENSE-CFPA.txt");
+    assert!(cfpa_license_text.contains("Attribution-NonCommercial-ShareAlike 4.0 International"));
+    assert!(cfpa_license_text.contains("NonCommercial"));
 
     let manifest: serde_json::Value =
         serde_json::from_str(&zip_text(archive_path, "caimeng_manifest.json")).unwrap();
     assert_eq!(manifest["external_reused_entries"], 2);
     assert_eq!(manifest["cfpa_license"], "CC BY-NC-SA 4.0");
+    assert_eq!(manifest["cfpa_license_file"], "LICENSE-CFPA.txt");
+    assert_eq!(
+        manifest["cfpa_contributors"],
+        "https://github.com/CFPAOrg/Minecraft-Mod-Language-Package/graphs/contributors"
+    );
     assert!(manifest["cfpa_attribution"]
         .as_str()
         .unwrap()
@@ -630,6 +647,26 @@ fn external_pack_reuse_skips_ai_and_exports_credits_and_license() {
         .as_str()
         .unwrap()
         .contains("CC BY-NC-SA 4.0"));
+    for key in [
+        "cfpa_sharealike_notice",
+        "cfpa_noncommercial_notice",
+        "cfpa_modification_notice",
+        "cfpa_warranty_disclaimer",
+    ] {
+        assert!(!manifest[key].as_str().unwrap().is_empty(), "{key} 不应为空");
+    }
+    assert!(manifest["cfpa_sharealike_notice"]
+        .as_str()
+        .unwrap()
+        .contains("相同方式共享"));
+    assert!(manifest["cfpa_noncommercial_notice"]
+        .as_str()
+        .unwrap()
+        .contains("非商业"));
+    assert!(manifest["cfpa_modification_notice"]
+        .as_str()
+        .unwrap()
+        .contains("格式转换"));
     assert_eq!(manifest["credits"].as_str().unwrap().contains("CREDITS.txt"), true);
 }
 
@@ -834,6 +871,11 @@ fn export_all_merges_every_translated_entry_into_one_versioned_resource_pack() {
     assert!(packages.iter().any(|p| p.as_str() == Some("Beta Magic")));
     assert_eq!(manifest["external_reused_entries"], 1);
     assert_eq!(manifest["cfpa_license"], "CC BY-NC-SA 4.0");
+    assert_eq!(manifest["cfpa_license_file"], "LICENSE-CFPA.txt");
+    assert_eq!(
+        manifest["cfpa_contributors"],
+        "https://github.com/CFPAOrg/Minecraft-Mod-Language-Package/graphs/contributors"
+    );
     assert!(manifest["cfpa_attribution"]
         .as_str()
         .unwrap()
@@ -842,11 +884,25 @@ fn export_all_merges_every_translated_entry_into_one_versioned_resource_pack() {
         .as_str()
         .unwrap()
         .contains("CC BY-NC-SA 4.0"));
+    for key in [
+        "cfpa_sharealike_notice",
+        "cfpa_noncommercial_notice",
+        "cfpa_modification_notice",
+        "cfpa_warranty_disclaimer",
+    ] {
+        assert!(!manifest[key].as_str().unwrap().is_empty(), "{key} 不应为空");
+    }
 
     let credits = zip_text(&archive.path, "CREDITS.txt");
     assert!(credits.contains("CFPAOrg/Minecraft-Mod-Language-Package"));
     assert!(credits.contains("CC BY-NC-SA 4.0"));
     assert!(credits.contains("https://creativecommons.org/licenses/by-nc-sa/4.0/"));
+    assert!(credits.contains("LICENSE-CFPA.txt"));
+    assert!(credits.contains("相同方式共享"));
+    assert!(credits.contains("非商业性使用"));
+    assert!(credits.contains("修改说明"));
+    let cfpa_license_text = zip_text(&archive.path, "LICENSE-CFPA.txt");
+    assert!(cfpa_license_text.contains("Attribution-NonCommercial-ShareAlike 4.0 International"));
 
     // 即使扫描结果没有整体版本，也能从内容包元数据推断出 1.19.2
     let mut no_detected = result.clone();

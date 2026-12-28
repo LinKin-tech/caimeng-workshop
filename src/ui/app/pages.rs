@@ -5,7 +5,8 @@ use crate::ai;
 use crate::csv_import;
 use crate::exporter;
 use crate::external_pack::{
-    CfpaAsset, CFPA_ATTRIBUTION, CFPA_LICENSE, CFPA_LICENSE_URL, CFPA_REPO_URL, LOCAL_ATTRIBUTION,
+    CfpaAsset, CFPA_ATTRIBUTION, CFPA_CONTRIBUTORS_URL, CFPA_LICENSE, CFPA_LICENSE_FILE,
+    CFPA_LICENSE_URL, CFPA_REPO_URL, LOCAL_ATTRIBUTION,
 };
 use crate::model::{
     ApiProtocol, ContentKind, GlossaryEntry, NewGlossaryEntry, ProviderConfig, ProviderKind, Skill,
@@ -2094,9 +2095,17 @@ impl WorkshopApp {
                     );
                     ui.horizontal_wrapped(|ui| {
                         ui.hyperlink_to("CFPAOrg/Minecraft-Mod-Language-Package", CFPA_REPO_URL);
+                        ui.hyperlink_to("贡献者名单", CFPA_CONTRIBUTORS_URL);
                         ui.label(RichText::new(format!("· {CFPA_LICENSE}")).color(p.secondary));
                         ui.hyperlink_to("许可说明", CFPA_LICENSE_URL);
                     });
+                    ui.label(
+                        RichText::new(format!(
+                            "导出含 CFPA 译文的资源包时将附带 CREDITS.txt 与 {CFPA_LICENSE_FILE} 许可全文，并按署名、非商业与相同方式共享要求再分发。"
+                        ))
+                        .size(11.0)
+                        .color(p.text_faint),
+                    );
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -2766,9 +2775,17 @@ impl WorkshopApp {
                                     "CFPAOrg/Minecraft-Mod-Language-Package",
                                     CFPA_REPO_URL,
                                 );
+                                ui.hyperlink_to("贡献者名单", CFPA_CONTRIBUTORS_URL);
                                 pill(ui, &t, CFPA_LICENSE, p.secondary);
                                 ui.hyperlink_to("查看许可说明", CFPA_LICENSE_URL);
                             });
+                            ui.label(
+                                RichText::new(format!(
+                                    "含 CFPA 译文的导出资源包会附带 CREDITS.txt 与 {CFPA_LICENSE_FILE}；再分发须署名、非商业、注明修改并相同方式共享。"
+                                ))
+                                .size(11.0)
+                                .color(p.text_faint),
+                            );
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(LOCAL_ATTRIBUTION)
@@ -4424,7 +4441,7 @@ impl WorkshopApp {
                             ),
                             (
                                 "外部汉化复用",
-                                "导入 CFPA 等开源汉化资源包，按命名空间 + 键复用已有译文，命中内容不提交 AI；导出时附带署名与许可。",
+                                "导入 CFPA 等开源汉化资源包，按命名空间 + 键复用已有译文，命中内容不提交 AI；导出时附带 CREDITS.txt、LICENSE-CFPA.txt 与完整署名许可。",
                             ),
                             (
                                 "整体汉化资源包",
@@ -4537,7 +4554,7 @@ impl WorkshopApp {
                     });
                     ui.label(
                         RichText::new(
-                            "程序本身不包含任何远程仓库操作；源码已按授权托管在 GitHub 私有仓库，方便后续版本迭代与维护。",
+                            "程序本身不包含任何远程仓库操作；源码已按授权托管在 GitHub，方便后续版本迭代与维护。",
                         )
                         .size(12.0)
                         .color(p.text_muted),
@@ -4564,21 +4581,39 @@ impl WorkshopApp {
                             "CFPAOrg/Minecraft-Mod-Language-Package",
                             CFPA_REPO_URL,
                         );
+                        ui.hyperlink_to("贡献者名单", CFPA_CONTRIBUTORS_URL);
                         pill(ui, &t, CFPA_LICENSE, p.secondary);
                         ui.hyperlink_to("查看许可全文", CFPA_LICENSE_URL);
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(LOCAL_ATTRIBUTION)
-                            .size(11.5)
-                            .color(p.text_faint),
-                    );
-                    ui.label(
                         RichText::new(
-                            "· 导出的资源包（包括合并后的整体资源包或是单个内容包）若包含外部复用译文，zip 内会附带 CREDITS.txt，caimeng_manifest.json 也会记录署名与许可信息；复用内容不提交给 AI，且不会覆盖已有译文。",
+                            "· 复用自 CFPA 的译文，以及对其筛选、按命名空间与语言键合并、格式转换形成的改编部分，按 CC BY-NC-SA 4.0 提供；如导出资源包整体构成改编，则整体适用同一许可。复用译文文本未由本程序 AI 改写。",
                         )
                         .size(11.5)
                         .color(p.text_muted),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "· CC BY-NC-SA 4.0 要求署名、注明修改、非商业性使用与相同方式共享；不得附加法律条款或技术措施限制他人行使许可权利。",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                    ui.label(
+                        RichText::new(
+                            format!(
+                                "· 导出的资源包（包括合并后的整体资源包或单个内容包）若包含外部复用译文，zip 内会附带 CREDITS.txt；含 CFPA 译文时另附 {CFPA_LICENSE_FILE} 完整许可全文，caimeng_manifest.json 同步记录署名、贡献者页面、修改说明、非商业与相同方式共享声明；复用内容不提交给 AI，且不会覆盖已有译文。"
+                            ),
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(LOCAL_ATTRIBUTION)
+                            .size(11.5)
+                            .color(p.text_faint),
                     );
                 });
                 ui.add_space(8.0);

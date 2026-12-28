@@ -1,10 +1,10 @@
 # 彩梦汉化工坊 · Caimeng Workshop
 
-**Minecraft 整合包汉化工作台 · v1.3**
+**Minecraft 整合包汉化工作台 · v1.3.1**
 
 彩梦汉化工坊是一款使用 **Rust** 编写的跨平台桌面应用（Windows / Linux），面向 Minecraft 整合包汉化场景：从扫描、术语复用、AI 翻译、人工审核，到任务书写回与汉化资源包导出，一站式完成整个汉化流程。界面为完全原创设计，内置 6 套可实时切换的主题风格。
 
-> 当前状态：v1.3 已完成开发、构建与发布；源码托管于 [GitHub 仓库](https://github.com/LinKin-tech/caimeng-workshop)
+> 当前状态：v1.3.1 已完成 CFPA 许可合规补强、构建与发布；源码托管于 [GitHub 仓库](https://github.com/LinKin-tech/caimeng-workshop)。
 
 ---
 
@@ -39,7 +39,7 @@
 | AI 模型列表 | 在「AI 与设置」中一键获取当前平台可用模型并下拉选择，无需逐项手动配置模型名称；获取失败时仍可手动填写 |
 | 人工审核 | 审核通过的译文可一键写入术语库；每次审核操作都会记录到本地 SQLite 的审核历史表 |
 | 任务书写回 | 生成写回计划 → 弹窗向用户确认 → 自动备份原文件 → 校验结构后写回原文件；若文件在扫描后被外部修改则自动中止，不会破坏原文件 |
-| 汉化资源包导出 | 「导出全部」把整合包内所有已汉化词条合并为**单个**整体汉化资源包 zip，文件名与 `pack.mcmeta` 的 `pack_format` 按当前整合包 Minecraft 版本生成（如 1.19.2 → 9），不再每个模组各导出一份；「导出当前包」仍可按单个内容包导出；自动合并已有 `zh_cn` 底稿，含外部复用译文时附带 `CREDITS.txt` 与许可信息 |
+| 汉化资源包导出 | 「导出全部」把整合包内所有已汉化词条合并为**单个**整体汉化资源包 zip，文件名与 `pack.mcmeta` 的 `pack_format` 按当前整合包 Minecraft 版本生成（如 1.19.2 → 9），不再每个模组各导出一份；「导出当前包」仍可按单个内容包导出；自动合并已有 `zh_cn` 底稿，含外部复用译文时附带 `CREDITS.txt`，含 CFPA 译文时另附 `LICENSE-CFPA.txt` 完整许可全文 |
 | 术语库 | 本地 SQLite 存储，位于程序运行目录下的 `caimeng_data/glossary.sqlite3`；支持增删改查、审核状态、分类、来源与备注；术语库页面提供**分类下拉框**按分类筛选，不再把分类标签堆在一起 |
 | CSV 术语导入 | 从 CSV 术语表批量导入术语：自动识别逗号 / 分号 / Tab 分隔符与表头，支持 RFC 4180 引号转义、UTF-8 / UTF-16 / GB18030 编码，导入前可预览解析结果并查看跳过行数与警告 |
 | 自定义提示词 | 7 类内容各自拥有可编辑的译者提示词，可随时恢复默认；系统级保留规则与术语强制约束始终生效 |
@@ -92,7 +92,7 @@
 
 v1.2 新增：把开源汉化资源包的成果直接复用到整合包汉化中，避免重复调用 AI。
 
-- **参考项目**：[CFPAOrg/Minecraft-Mod-Language-Package](https://github.com/CFPAOrg/Minecraft-Mod-Language-Package)（Minecraft 模组汉化万用包），遵循 **CC BY-NC-SA 4.0**。
+- **参考项目**：[CFPAOrg/Minecraft-Mod-Language-Package](https://github.com/CFPAOrg/Minecraft-Mod-Language-Package)（Minecraft 模组汉化万用包），遵循 **CC BY-NC-SA 4.0**；[贡献者名单](https://github.com/CFPAOrg/Minecraft-Mod-Language-Package/graphs/contributors) 与 [许可全文](https://creativecommons.org/licenses/by-nc-sa/4.0/) 一并保留。
 - **两种导入方式**：
   1. **导入本地资源包 / 目录**：选择资源包 `.zip`，或已解压的资源包目录 / CFPA 仓库目录；
   2. **从 CFPA 获取最新资源包**：程序通过 GitHub API 读取 CFPA 最新 Release，列出可选资源包（按当前设置的 Minecraft 版本自动预选），确认后下载并导入；也可在弹窗中手动切换其它版本 / 加载器的资源包。
@@ -100,8 +100,8 @@ v1.2 新增：把开源汉化资源包的成果直接复用到整合包汉化中
 - **直接复用、不提交 AI**：命中的条目在扫描结束时就填入译文，状态标记为「外部复用」，因此不会进入 AI 翻译批次；未命中的条目照常交给 AI 或人工翻译。
 - **不覆盖已有译文**：只填充原本没有译文的条目，已有术语复用或人工译文保持不变。
 - **索引持久化**：导入的资源包与词条索引保存在 SQLite 的 `external_packs` / `external_entries` 表中；支持在页面上查看已导入资源包、再次导入覆盖更新，或一键清除外部索引。
-- **导出署名**：导出的汉化资源包若包含外部复用译文，会在 zip 内附带 `CREDITS.txt`（含 CFPA 致谢、项目地址、`CC BY-NC-SA 4.0` 许可说明），并在 `caimeng_manifest.json` 中记录 `credits` / `license` / `cfpa_attribution` 等字段。
-- **致谢**：程序页脚、术语库页面与关于页均展示 CFPA 开源致谢；感谢 CFPA 团队及全体开源译者的无私奉献。本项目与 CFPAOrg 无隶属关系。
+- **导出署名与许可**：导出的汉化资源包（单包或合并整体包）若包含外部复用译文，会在 zip 内附带 `CREDITS.txt`，完整列出署名、项目地址、贡献者页面、许可链接、修改说明、非商业与相同方式共享要求；若包含 CFPA 译文，还会附带 `LICENSE-CFPA.txt`（CC BY-NC-SA 4.0 完整协议全文）。`caimeng_manifest.json` 同步记录 `credits` / `license` / `cfpa_attribution` / `cfpa_contributors` / `cfpa_license_file` / `cfpa_sharealike_notice` / `cfpa_noncommercial_notice` / `cfpa_modification_notice` / `cfpa_warranty_disclaimer` 等字段。
+- **致谢**：程序页脚、术语库页面与关于页均展示 CFPA 开源致谢；感谢 CFPAOrg 及全体贡献者、译者的无私奉献。本项目与 CFPAOrg 无隶属关系。
 
 > 本地导入的外部资源包请遵循其随附的许可证与署名要求；复用内容的版权归原作者与译者所有。
 
@@ -127,6 +127,8 @@ v1.2 新增：把开源汉化资源包的成果直接复用到整合包汉化中
 ## 汉化资源包导出
 
 > **v1.3 更新**：「导出全部」不再为每个模组各生成一份资源包，而是把整合包内**所有已汉化词条**合并成**一个**对应当前整合包版本的汉化资源包 zip。
+>
+> **v1.3.1 许可合规补强**：含 CFPA 译文的导出包新增完整 `LICENSE-CFPA.txt`、贡献者链接、修改说明、非商业与相同方式共享声明；单包导出与合并整体导出同步生效。
 
 - **导出全部（整体汉化资源包）**：
   - 把整合包内所有可导出的内容包（模组、资源包、光影包等）的已汉化语言词条合并进同一个 zip；例如当前整合包为 Minecraft 1.19.2，就只生成一个 `pack_format = 9` 的整体资源包，而不是每个模组一份。
@@ -139,12 +141,12 @@ v1.2 新增：把开源汉化资源包的成果直接复用到整合包汉化中
 - **导出当前包（单个内容包）**：仍按单个内容包导出独立 zip（每个内容包一份），并继续遵守“仅导出已通过审核的译文”设置。
 - 任务书、KubeJS 脚本等没有语言文件路径的文本不会进入资源包，请使用「写回原文件」。
 - 导出报告会列出整体资源包（或每个单包）的文件名、Minecraft 版本、合并内容包数、条目数与警告信息。
-- 若导出内容包含「外部复用」译文，zip 内会附带 `CREDITS.txt`，`caimeng_manifest.json` 也会记录 `external_reused_entries`、`license` 与 CFPA 署名信息（合并后的整体资源包同样保留）；再分发时请遵循原资源包的许可（CFPA 内容为 CC BY-NC-SA 4.0）。
+- 若导出内容包含「外部复用」译文，zip 内会附带 `CREDITS.txt`；含 CFPA 译文时另附 `LICENSE-CFPA.txt` 完整协议全文。`caimeng_manifest.json` 同步记录 `external_reused_entries`、`license` 及 CFPA 署名、贡献者页面、修改说明、非商业与相同方式共享声明（合并后的整体资源包同样保留）。复用自 CFPA 的译文及其合并、整理、格式转换形成的改编部分按 CC BY-NC-SA 4.0 提供；如整体构成改编，则整体适用同一许可。
 
 ## 运行与数据目录
 
-- **Windows**：双击 `CaimengWorkshop-v1.3-windows-x86_64.exe` 即可运行。
-- **Linux**：`chmod +x caimeng-workshop-v1.3-linux-x86_64 && ./caimeng-workshop-v1.3-linux-x86_64`（需要 X11 或 Wayland 桌面环境及 OpenGL 支持）。
+- **Windows**：双击 `CaimengWorkshop-v1.3.1-windows-x86_64.exe` 即可运行。
+- **Linux**：`chmod +x caimeng-workshop-v1.3.1-linux-x86_64 && ./caimeng-workshop-v1.3.1-linux-x86_64`（需要 X11 或 Wayland 桌面环境及 OpenGL 支持）。
 
 所有数据均保存在**程序运行目录**下的 `caimeng_data/` 中（可通过环境变量 `CAIMENG_DATA_DIR` 覆盖）：
 
@@ -207,7 +209,7 @@ cargo test
 .
 ├── Cargo.toml / Cargo.lock
 ├── build.rs                    # Windows 资源（图标、版本信息）
-├── assets/                     # 内嵌字体与图标
+├── assets/                     # 内嵌字体、图标与第三方许可全文（licenses/）
 ├── src/
 │   ├── main.rs                 # 桌面应用入口（eframe）
 │   ├── lib.rs                  # 核心模块导出
@@ -235,13 +237,17 @@ cargo test
 - KubeJS 等脚本仅翻译静态字符串字面量，不会执行或理解脚本逻辑；涉及拼接、变量插值的文本会被跳过。
 - AI 译文质量取决于所选模型，正式发布前请务必人工审核。
 - 图形界面需要可用的 OpenGL 环境；无显示服务器的纯命令行环境无法运行桌面窗口。
-- 当前 v1.3 的 Linux 可执行文件为 x86_64 构建；其他架构需自行交叉编译。
+- 当前 v1.3.1 的 Linux 可执行文件为 x86_64 构建；其他架构需自行交叉编译。
 - 外部资源包复用基于「命名空间 + 语言键」匹配（提供原文时额外校验原文一致）；外部包中不存在的词条仍需交由 AI 或人工翻译。
-- 外部资源包内容版权归原作者与译者所有，再分发复用内容时请遵循原资源包许可（CFPA 内容为 CC BY-NC-SA 4.0）。
+- 外部资源包内容版权归原作者与译者所有。复用自 CFPA 的内容及其改编部分按 CC BY-NC-SA 4.0 提供（如整体构成改编则整体适用），再分发时须保留署名、注明修改、非商业使用并相同方式共享；本地导入的非 CFPA 资源包请遵循各自原许可。
 
 ## 许可与声明
 
 - 本项目以 [MIT License](LICENSE) 开源。
-- **开源致谢**：外部汉化复用功能参考并支持 [CFPAOrg/Minecraft-Mod-Language-Package](https://github.com/CFPAOrg/Minecraft-Mod-Language-Package)（Minecraft 模组汉化万用包）。感谢 CFPA 团队及全体开源译者的奉献；相关内容依据 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) 许可使用，本项目与 CFPAOrg 无隶属关系。
+- **开源致谢与 CFPA 许可**：外部汉化复用功能参考并支持 [CFPAOrg/Minecraft-Mod-Language-Package](https://github.com/CFPAOrg/Minecraft-Mod-Language-Package)（Minecraft 模组汉化万用包）。感谢 CFPAOrg 及全体贡献者、译者的奉献；本项目与 CFPAOrg 无隶属关系。
+  - 复用自 CFPA 的译文，以及对其筛选、按命名空间与语言键合并、格式转换形成的改编部分，按 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) 提供；如导出的资源包整体构成改编，则整体亦按同一许可提供。复用译文文本未由本程序 AI 改写。
+  - 该许可要求**署名、注明修改、非商业性使用与相同方式共享**；不得附加法律条款或技术措施限制他人行使许可权利。
+  - 含 CFPA 译文的导出资源包会附带 `CREDITS.txt` 与 `LICENSE-CFPA.txt` 完整协议全文，并在 `caimeng_manifest.json` 中记录对应署名与许可元数据。
+  - 贡献者页面：<https://github.com/CFPAOrg/Minecraft-Mod-Language-Package/graphs/contributors>；许可原文：<https://github.com/CFPAOrg/Minecraft-Mod-Language-Package/blob/main/LICENSE>。
 - 本工具仅用于学习、交流与个人汉化用途。汉化并分发他人作品前，请遵守原模组 / 整合包作者的知识产权与许可协议。
 - 使用云端 AI 平台时，待翻译文本会发送至对应平台，请自行评估隐私与合规要求；敏感内容请使用本地模型。

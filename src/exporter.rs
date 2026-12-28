@@ -1,3 +1,6 @@
+use crate::external_pack::{
+    CFPA_ATTRIBUTION, CFPA_LICENSE, CFPA_LICENSE_URL, CFPA_REPO_URL, LOCAL_ATTRIBUTION,
+};
 use crate::model::{
     AppSettings, ContentKind, ContentPackage, ScanResult, TranslationStatus, TranslationUnit,
     APP_NAME, APP_VERSION,
@@ -45,6 +48,8 @@ pub fn export_packages(
             continue;
         }
         let mut grouped: BTreeMap<String, Vec<&TranslationUnit>> = BTreeMap::new();
+        let mut external_reused = 0usize;
+        let mut cfpa_reused = 0usize;
         for unit in &package.units {
             let Some(pack_path) = &unit.pack_path else {
                 continue;
@@ -54,6 +59,12 @@ pub fn export_packages(
             }
             if settings.export_approved_only && unit.status != TranslationStatus::Approved {
                 continue;
+            }
+            if unit.status == TranslationStatus::ExternalReused {
+                external_reused += 1;
+                if unit.note.contains("CFPA") {
+                    cfpa_reused += 1;
+                }
             }
             grouped.entry(pack_path.clone()).or_default().push(unit);
         }
@@ -116,16 +127,44 @@ pub fn export_packages(
             entries_written += units.len();
             files.push((pack_path.clone(), bytes));
         }
-        let manifest = json!({
+        let generated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let mut manifest = json!({
             "app": APP_NAME,
             "version": APP_VERSION,
             "package": package.name,
             "kind": package.kind.plural_label(),
             "source": package.root,
-            "generated_at": Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            "generated_at": generated_at,
             "entries": entries_written,
             "note": "将本压缩包放入 resourcepacks 目录并在游戏中启用；模组需支持资源包覆盖语言文件。",
         });
+        if external_reused > 0 {
+            manifest["external_reused_entries"] = json!(external_reused);
+            manifest["credits"] = json!(
+                "本资源包包含复用自外部开源汉化资源包的译文，署名与许可全文见压缩包内 CREDITS.txt。"
+            );
+            manifest["license"] = json!(if cfpa_reused > 0 {
+                "外部复用内容遵循原资源包许可证；其中来自 CFPA 的内容遵循 CC BY-NC-SA 4.0"
+            } else {
+                "外部复用内容遵循原资源包许可证，详见 CREDITS.txt"
+            });
+            if cfpa_reused > 0 {
+                manifest["cfpa_attribution"] = json!(CFPA_ATTRIBUTION);
+                manifest["cfpa_repo"] = json!(CFPA_REPO_URL);
+                manifest["cfpa_license"] = json!(CFPA_LICENSE);
+                manifest["cfpa_license_url"] = json!(CFPA_LICENSE_URL);
+            }
+            files.push((
+                "CREDITS.txt".to_string(),
+                build_credits(
+                    &package.name,
+                    &generated_at,
+                    external_reused,
+                    cfpa_reused,
+                )
+                .into_bytes(),
+            ));
+        }
         files.push((
             "caimeng_manifest.json".to_string(),
             serde_json::to_vec_pretty(&manifest)?,
@@ -173,6 +212,36 @@ pub fn export_packages(
         ));
     }
     Ok(report)
+}
+
+/// 当导出内容包含外部资源包复用译文时生成 CREDITS.txt，保留署名与许可声明。
+fn build_credits(package: &str, generated_at: &str, external_reused: usize, cfpa_reused: usize) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("{APP_NAME} {APP_VERSION} · 汉化资源包署名与许可\n"));
+    out.push_str(&format!("内容包：{package}\n"));
+    out.push_str(&format!("导出时间：{generated_at}\n"));
+    out.push_str(&format!(
+        "本资源包包含 {external_reused} 条复用自外部开源汉化资源包的译文。\n"
+    ));
+    if cfpa_reused > 0 {
+        out.push_str("\n【CFPA 开源项目致谢】\n");
+        out.push_str(&format!("其中 {cfpa_reused} 条来自 CFPAOrg 的开源汉化项目。\n"));
+        out.push_str(CFPA_ATTRIBUTION);
+        out.push('\n');
+        out.push_str(&format!("项目地址：{CFPA_REPO_URL}\n"));
+        out.push_str(&format!("许可协议：{CFPA_LICENSE}\n"));
+        out.push_str(&format!("许可全文：{CFPA_LICENSE_URL}\n"));
+        out.push_str(
+            "提示：CC BY-NC-SA 4.0 要求署名、非商业性使用与相同方式共享；再分发或改编这些内容时，请保留本致谢与许可声明。\n",
+        );
+    }
+    out.push_str("\n【本地导入的外部资源包】\n");
+    out.push_str(LOCAL_ATTRIBUTION);
+    out.push('\n');
+    out.push_str("\n【说明】\n");
+    out.push_str("复用内容按「命名空间 + 语言键」直接取自外部资源包，未提交给 AI 改写，也未替换整合包中已有的译文。\n");
+    out.push_str("本程序与 CFPAOrg 无隶属关系。\n");
+    out
 }
 
 fn write_zip(path: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {

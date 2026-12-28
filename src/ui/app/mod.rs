@@ -14,6 +14,9 @@ use std::time::Duration;
 use crate::ai::BatchResult;
 use crate::db::{Database, GlossaryStats};
 use crate::exporter::ExportReport;
+use crate::external_pack::{
+    self, CfpaAsset, CfpaRelease, ExternalImportReport, ExternalPackSummary, ImportOptions,
+};
 use crate::model::{
     AppSettings, ContentKind, GlossaryEntry, NewGlossaryEntry, ProviderKind, ScanResult, Skill,
     Toast, ToastKind, TranslationStatus, TranslationUnit, APP_NAME, APP_VERSION,
@@ -64,7 +67,7 @@ impl Page {
         match self {
             Page::Overview => "选择整合包或目录，开始一次可审核、可回滚的本地化流程",
             Page::Workbench => "对照原文、审核译文，并将结果导出为资源包或写回任务书",
-            Page::Glossary => "术语在翻译前直接复用；审核通过的译文可沉淀为本地 SQLite 术语",
+            Page::Glossary => "翻译前复用本地术语与外部汉化资源包；按分类筛选并维护本地 SQLite 术语",
             Page::Prompts => "为每类内容定制 AI 的角色、语气与领域规则",
             Page::Skills => "启用、编辑、导入或重置可复用的翻译技能",
             Page::AiSettings => "配置云端或本地模型、目标语言、批处理参数与界面主题",
@@ -221,6 +224,7 @@ pub struct WorkshopApp {
     pub(super) glossary_stats: GlossaryStats,
     pub(super) glossary_search: String,
     pub(super) glossary_only_approved: bool,
+    pub(super) glossary_category: Option<String>,
     pub(super) glossary_dirty: bool,
     pub(super) glossary_editor: Option<GlossaryEditor>,
     pub(super) glossary_delete: Option<GlossaryEntry>,
@@ -246,6 +250,15 @@ pub struct WorkshopApp {
     pub(super) fetched_models: Vec<String>,
     pub(super) fetched_models_for: Option<ProviderKind>,
     pub(super) models_error: Option<String>,
+    pub(super) external_summary: ExternalPackSummary,
+    pub(super) external_rx: Option<Receiver<Result<ExternalImportReport, String>>>,
+    pub(super) external_busy: bool,
+    pub(super) external_clear_confirm: bool,
+    pub(super) cfpa_rx: Option<Receiver<Result<CfpaRelease, String>>>,
+    pub(super) cfpa_fetching: bool,
+    pub(super) cfpa_release: Option<CfpaRelease>,
+    pub(super) cfpa_selected_asset: Option<String>,
+    pub(super) cfpa_error: Option<String>,
     pub(super) pending_writeback: Option<WriteBackPlan>,
     pub(super) writeback_report: Option<WriteBackReport>,
     pub(super) export_report: Option<ExportReport>,
@@ -277,6 +290,7 @@ impl WorkshopApp {
         let selected_skill = skills.skills().first().map(|s| s.id.clone());
         let skill_editor = skills.skills().first().map(SkillEditor::from_skill);
         let root_input = settings.recent_root.clone().unwrap_or_default();
+        let external_summary = db.external_pack_summary().unwrap_or_default();
 
         Ok(Self {
             db,
@@ -300,6 +314,7 @@ impl WorkshopApp {
             glossary_stats,
             glossary_search: String::new(),
             glossary_only_approved: false,
+            glossary_category: None,
             glossary_dirty: false,
             glossary_editor: None,
             glossary_delete: None,
@@ -325,6 +340,15 @@ impl WorkshopApp {
             fetched_models: Vec::new(),
             fetched_models_for: None,
             models_error: None,
+            external_summary,
+            external_rx: None,
+            external_busy: false,
+            external_clear_confirm: false,
+            cfpa_rx: None,
+            cfpa_fetching: false,
+            cfpa_release: None,
+            cfpa_selected_asset: None,
+            cfpa_error: None,
             pending_writeback: None,
             writeback_report: None,
             export_report: None,
@@ -369,17 +393,120 @@ impl WorkshopApp {
     }
 
     pub(super) fn refresh_glossary(&mut self) {
+        if let Ok(stats) = self.db.glossary_stats() {
+            if let Some(selected) = &self.glossary_category {
+                if !stats.categories.iter().any(|(category, _)| category == selected) {
+                    self.glossary_category = None;
+                }
+            }
+            self.glossary_stats = stats;
+        }
         match self
             .db
             .list_glossary(&self.glossary_search, self.glossary_only_approved)
         {
-            Ok(entries) => self.glossary = entries,
+            Ok(mut entries) => {
+                if let Some(selected) = &self.glossary_category {
+                    entries.retain(|entry| &entry.category == selected);
+                }
+                self.glossary = entries;
+            }
             Err(err) => self.toast(format!("读取术语库失败：{err:#}"), ToastKind::Error),
         }
-        if let Ok(stats) = self.db.glossary_stats() {
-            self.glossary_stats = stats;
-        }
         self.glossary_dirty = false;
+    }
+
+    fn refresh_external_summary(&mut self) {
+        match self.db.external_pack_summary() {
+            Ok(summary) => self.external_summary = summary,
+            Err(err) => self.toast(format!("读取外部资源包索引失败：{err:#}"), ToastKind::Error),
+        }
+    }
+
+    fn apply_external_to_current_scan(&mut self) -> usize {
+        let entries = match self.db.external_entries_for_reuse(&self.settings.source_lang) {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.toast(format!("读取外部汉化索引失败：{err:#}"), ToastKind::Error);
+                return 0;
+            }
+        };
+        let Some(scan) = &mut self.scan else {
+            return 0;
+        };
+        external_pack::apply_external_reuse(scan, &entries)
+    }
+
+    fn start_external_import(&mut self, path: PathBuf) {
+        if self.external_busy || self.cfpa_fetching {
+            self.toast("外部资源包正在处理中，请稍候", ToastKind::Warning);
+            return;
+        }
+        let data_dir = self.db.data_dir().to_path_buf();
+        let options = ImportOptions::local(&self.settings.source_lang, &self.settings.target_lang);
+        let display = path.display().to_string();
+        let (tx, rx) = mpsc::channel();
+        self.external_rx = Some(rx);
+        self.external_busy = true;
+        self.cfpa_error = None;
+        thread::spawn(move || {
+            let result = external_pack::import_into_data_dir(&data_dir, &path, &options)
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(result);
+        });
+        self.toast(format!("正在解析外部汉化资源包：{display}"), ToastKind::Info);
+    }
+
+    fn start_cfpa_fetch(&mut self) {
+        if self.external_busy || self.cfpa_fetching {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cfpa_rx = Some(rx);
+        self.cfpa_fetching = true;
+        self.cfpa_error = None;
+        self.cfpa_release = None;
+        thread::spawn(move || {
+            let result = external_pack::fetch_cfpa_latest_release()
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(result);
+        });
+        self.toast("正在获取 CFPA 开源汉化资源包的最新 Release…", ToastKind::Info);
+    }
+
+    fn start_cfpa_download(&mut self, release: &CfpaRelease, asset: &CfpaAsset) {
+        if self.external_busy {
+            return;
+        }
+        let data_dir = self.db.data_dir().to_path_buf();
+        let destination = data_dir
+            .join("external_packs")
+            .join(safe_external_asset_name(&asset.name));
+        let options = ImportOptions::cfpa(
+            &self.settings.source_lang,
+            &self.settings.target_lang,
+            &release.tag,
+            &asset.name,
+        );
+        let url = asset.download_url.clone();
+        let label = asset.name.clone();
+        let (tx, rx) = mpsc::channel();
+        self.external_rx = Some(rx);
+        self.external_busy = true;
+        self.cfpa_release = None;
+        self.cfpa_selected_asset = None;
+        thread::spawn(move || {
+            let result = external_pack::download_file(&url, &destination)
+                .and_then(|_| {
+                    external_pack::import_into_data_dir(&data_dir, &destination, &options)
+                })
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(result);
+        });
+        self.toast(
+            format!("正在下载并导入 CFPA 资源包「{label}」…"),
+            ToastKind::Info,
+        );
     }
 
     fn start_scan(&mut self) {
@@ -418,6 +545,11 @@ impl WorkshopApp {
     fn finish_scan(&mut self, mut result: ScanResult) {
         let glossary = self.db.glossary_for_reuse().unwrap_or_default();
         let reused = inject_glossary(&mut result, &glossary);
+        let external_entries = self
+            .db
+            .external_entries_for_reuse(&self.settings.source_lang)
+            .unwrap_or_default();
+        let external_reused = external_pack::apply_external_reuse(&mut result, &external_entries);
         let packages = result.packages.len();
         let units = result.total_units();
         let warnings = result.warnings.len();
@@ -436,8 +568,9 @@ impl WorkshopApp {
             self.root_input = result.root.clone();
             self.settings_dirty = true;
         }
-        let summary =
-            format!("扫描完成：{packages} 个内容包，{units} 条文本，直接复用 {reused} 条术语");
+        let summary = format!(
+            "扫描完成：{packages} 个内容包，{units} 条文本，直接复用 {reused} 条术语、{external_reused} 条外部汉化"
+        );
         self.last_scan_summary = Some(summary.clone());
         self.scan = Some(result);
         self.page = Page::Workbench;
@@ -557,6 +690,66 @@ impl WorkshopApp {
         }
 
         let mut test_result = None;
+        let mut external_result = None;
+        if let Some(rx) = &self.external_rx {
+            if let Ok(result) = rx.try_recv() {
+                external_result = Some(result);
+            }
+        }
+        if let Some(result) = external_result {
+            self.external_rx = None;
+            self.external_busy = false;
+            match result {
+                Ok(report) => {
+                    self.refresh_external_summary();
+                    let extra = self.apply_external_to_current_scan();
+                    let mut message = format!(
+                        "已导入外部汉化资源包「{}」：{} 个语言文件，索引 {} 条译文",
+                        report.source.name, report.files, report.source.entries
+                    );
+                    if extra > 0 {
+                        message.push_str(&format!("；当前扫描结果补充复用 {extra} 条"));
+                    }
+                    self.toast(message, ToastKind::Success);
+                    if report.skipped_files > 0 || !report.warnings.is_empty() {
+                        let warning = if let Some(first) = report.warnings.first() {
+                            format!(
+                                "外部资源包有 {} 个文件未导入：{}",
+                                report.skipped_files, first
+                            )
+                        } else {
+                            format!("外部资源包有 {} 个文件未导入", report.skipped_files)
+                        };
+                        self.toast(warning, ToastKind::Warning);
+                    }
+                }
+                Err(err) => self.toast(format!("外部资源包导入失败：{err}"), ToastKind::Error),
+            }
+        }
+
+        let mut cfpa_result = None;
+        if let Some(rx) = &self.cfpa_rx {
+            if let Ok(result) = rx.try_recv() {
+                cfpa_result = Some(result);
+            }
+        }
+        if let Some(result) = cfpa_result {
+            self.cfpa_rx = None;
+            self.cfpa_fetching = false;
+            match result {
+                Ok(release) => {
+                    self.cfpa_selected_asset =
+                        preferred_cfpa_asset(&release.assets, &self.settings.mc_version);
+                    self.cfpa_release = Some(release);
+                    self.cfpa_error = None;
+                }
+                Err(err) => {
+                    self.cfpa_error = Some(err.clone());
+                    self.toast(format!("获取 CFPA Release 失败：{err}"), ToastKind::Error);
+                }
+            }
+        }
+
         if let Some(rx) = &self.test_rx {
             if let Ok(result) = rx.try_recv() {
                 test_result = Some(result);
@@ -625,7 +818,13 @@ impl WorkshopApp {
             }
         }
 
-        if self.ai_active || self.scanning || self.testing || self.fetching_models {
+        if self.ai_active
+            || self.scanning
+            || self.testing
+            || self.fetching_models
+            || self.external_busy
+            || self.cfpa_fetching
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -819,7 +1018,12 @@ impl WorkshopApp {
                             &format!("{} {}", provider.badge(), provider.label()),
                             badge_color,
                         );
-                        if self.scanning || self.ai_active || self.testing {
+                        if self.scanning
+                            || self.ai_active
+                            || self.testing
+                            || self.external_busy
+                            || self.cfpa_fetching
+                        {
                             ui.spinner();
                         }
                     });
@@ -834,7 +1038,7 @@ impl WorkshopApp {
         let t = self.theme;
         let p = t.p();
         egui::TopBottomPanel::bottom("caimeng_statusbar")
-            .exact_height(30.0)
+            .exact_height(34.0)
             .frame(
                 Frame::none()
                     .fill(p.bg_alt)
@@ -846,21 +1050,25 @@ impl WorkshopApp {
                         "正在扫描内容…".to_string()
                     } else if self.ai_active {
                         format!("AI 翻译中 {}/{}", self.ai_done, self.ai_total)
+                    } else if self.external_busy || self.cfpa_fetching {
+                        "正在处理外部汉化资源包…".to_string()
                     } else if self.testing {
                         "正在测试 AI 连接…".to_string()
                     } else {
                         format!(
-                            "就绪 · 术语 {} 条 · 数据目录 {}",
+                            "就绪 · 术语 {} 条 · 外部索引 {} 条",
                             self.glossary_stats.total,
-                            self.db.data_dir().display()
+                            self.external_summary.entry_count
                         )
                     };
-                    ui.label(RichText::new(status).size(11.5).color(p.text_muted));
+                    ui.label(RichText::new(status).size(11.0).color(p.text_muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("{APP_NAME} {APP_VERSION} · SQLite 本地存储"))
-                                .size(11.0)
-                                .color(p.text_faint),
+                            RichText::new(
+                                "开源致谢：CFPAOrg/Minecraft-Mod-Language-Package · CC BY-NC-SA 4.0",
+                            )
+                            .size(10.5)
+                            .color(p.text_faint),
                         );
                     });
                 });
@@ -970,6 +1178,48 @@ fn inject_glossary(result: &mut ScanResult, glossary: &[GlossaryEntry]) -> usize
         }
     }
     reused
+}
+
+fn preferred_cfpa_asset(assets: &[CfpaAsset], mc_version: &str) -> Option<String> {
+    let parts: Vec<&str> = mc_version.trim().split('.').collect();
+    if parts.len() >= 2 && parts[0] == "1" {
+        let suffix = format!("-1-{}.zip", parts[1]);
+        if let Some(asset) = assets.iter().find(|asset| {
+            let lower = asset.name.to_ascii_lowercase();
+            lower.ends_with(&suffix) && !lower.contains("fabric")
+        }) {
+            return Some(asset.name.clone());
+        }
+    }
+    assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case("Minecraft-Mod-Language-Modpack.zip"))
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|asset| !asset.name.to_ascii_lowercase().contains("fabric"))
+        })
+        .or_else(|| assets.first())
+        .map(|asset| asset.name.clone())
+}
+
+fn safe_external_asset_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "cfpa-language-pack.zip".to_string()
+    } else {
+        cleaned
+    }
 }
 
 fn install_fonts(ctx: &egui::Context) {

@@ -109,6 +109,7 @@ pub fn status_color(t: &ThemeDef, status: TranslationStatus) -> Color32 {
     match status {
         TranslationStatus::Pending => p.text_muted,
         TranslationStatus::GlossaryReused => p.secondary,
+        TranslationStatus::ExternalReused => p.accent_hover,
         TranslationStatus::AiDraft => p.accent_hover,
         TranslationStatus::Edited => p.warning,
         TranslationStatus::Approved => p.success,

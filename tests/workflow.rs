@@ -503,3 +503,132 @@ fn ships_multiple_themes_and_covers_supported_versions_and_providers() {
         assert_eq!(ContentKind::from_prompt_key(kind.prompt_key()), Some(kind));
     }
 }
+
+#[test]
+fn external_pack_reuse_skips_ai_and_exports_credits_and_license() {
+    use caimeng_workshop::external_pack::{
+        apply_external_reuse, import_and_store, ImportOptions, CFPA_LICENSE,
+    };
+
+    let tmp = TempDir::new("external");
+    let root = tmp.path().join("modpack");
+    fs::create_dir_all(&root).unwrap();
+    make_zip(
+        &root.join("mods/example.jar"),
+        &[(
+            "assets/example/lang/en_us.json",
+            r#"{"item.example.wand":"Magic Wand","item.example.ore":"Mystic Ore","item.example.keep":"Keep Me"}"#,
+        )],
+    );
+
+    // 模拟 CFPA 开源汉化资源包快照：仅包含 zh_cn 译文（不含 en_us 原文）
+    let pack_zip = tmp.path().join("cfpa-pack.zip");
+    make_zip(
+        &pack_zip,
+        &[
+            (
+                "assets/example/lang/zh_cn.json",
+                r#"{"item.example.wand":"魔法法杖","item.example.ore":"神秘矿石","item.example.absent":"未命中词条"}"#,
+            ),
+            (
+                "pack.mcmeta",
+                r#"{"pack":{"pack_format":15,"description":"CFPA snapshot"}}"#,
+            ),
+        ],
+    );
+
+    let data_dir = tmp.path().join("caimeng_data");
+    let mut db = Database::open_in(&data_dir).unwrap();
+    let report = import_and_store(
+        &mut db,
+        &pack_zip,
+        &ImportOptions::cfpa("en_us", "zh_cn", "Snapshot-test", "cfpa-pack.zip"),
+    )
+    .unwrap();
+    assert_eq!(report.source.entries, 3);
+    assert_eq!(report.source.license, CFPA_LICENSE);
+    assert!(report.source.attribution.contains("CFPA"));
+
+    let entries = db.external_entries_for_reuse("en_us").unwrap();
+    assert_eq!(entries.len(), 3);
+
+    let mut result = scan_path(&root, &ScanOptions::default()).unwrap();
+    let reused = apply_external_reuse(&mut result, &entries);
+    assert_eq!(reused, 2, "命名空间 + 语言键命中的两条应直接复用");
+
+    let mod_pkg = result
+        .packages
+        .iter()
+        .find(|p| p.kind == ContentKind::Mod)
+        .unwrap()
+        .clone();
+    let wand = mod_pkg
+        .units
+        .iter()
+        .find(|u| u.key == "item.example.wand")
+        .unwrap();
+    assert_eq!(wand.target, "魔法法杖");
+    assert_eq!(wand.status, TranslationStatus::ExternalReused);
+    assert!(wand.note.contains("CFPA"));
+    let keep = mod_pkg
+        .units
+        .iter()
+        .find(|u| u.key == "item.example.keep")
+        .unwrap();
+    assert_eq!(keep.status, TranslationStatus::Pending);
+    assert!(keep.target.is_empty());
+
+    // 命中外部复用的条目已有译文，不会进入 AI 批次；只有未命中的条目需要提交
+    let pending: Vec<_> = mod_pkg
+        .units
+        .iter()
+        .filter(|u| !u.has_translation() && u.status != TranslationStatus::Skipped)
+        .cloned()
+        .collect();
+    assert_eq!(pending.len(), 1);
+    let settings = AppSettings::default();
+    let skills = SkillStore::load_or_init(&data_dir).unwrap();
+    let (_system, user) = ai::build_prompt(
+        &settings,
+        ContentKind::Mod,
+        skills.skills(),
+        &[],
+        &pending,
+    );
+    assert!(user.contains("item.example.keep"));
+    assert!(!user.contains("item.example.wand"));
+    assert!(!user.contains("item.example.ore"));
+
+    // 导出资源包：外部复用译文可导出，并附带 CREDITS.txt 与许可信息
+    let out_dir = data_dir.join("exports");
+    let export_report =
+        exporter::export_packages(&result, &[mod_pkg.id.clone()], &settings, &out_dir).unwrap();
+    assert_eq!(export_report.total_entries, 2);
+    let archive_path = &export_report.archives[0].path;
+    let lang: serde_json::Value = serde_json::from_str(&zip_text(
+        archive_path,
+        "assets/example/lang/zh_cn.json",
+    ))
+    .unwrap();
+    assert_eq!(lang["item.example.wand"], "魔法法杖");
+    assert_eq!(lang["item.example.ore"], "神秘矿石");
+
+    let credits = zip_text(archive_path, "CREDITS.txt");
+    assert!(credits.contains("CFPAOrg/Minecraft-Mod-Language-Package"));
+    assert!(credits.contains("CC BY-NC-SA 4.0"));
+    assert!(credits.contains("https://creativecommons.org/licenses/by-nc-sa/4.0/"));
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(&zip_text(archive_path, "caimeng_manifest.json")).unwrap();
+    assert_eq!(manifest["external_reused_entries"], 2);
+    assert_eq!(manifest["cfpa_license"], "CC BY-NC-SA 4.0");
+    assert!(manifest["cfpa_attribution"]
+        .as_str()
+        .unwrap()
+        .contains("CFPA"));
+    assert!(manifest["license"]
+        .as_str()
+        .unwrap()
+        .contains("CC BY-NC-SA 4.0"));
+    assert_eq!(manifest["credits"].as_str().unwrap().contains("CREDITS.txt"), true);
+}

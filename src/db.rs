@@ -1,3 +1,4 @@
+use crate::external_pack::{ExternalEntry, ExternalPackSource, ExternalPackSummary};
 use crate::model::{GlossaryEntry, NewGlossaryEntry};
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -75,6 +76,32 @@ impl Database {
                 action TEXT NOT NULL,\n\
                 created_at TEXT NOT NULL\n\
              );",
+        )?;
+        self.conn.execute_batch(
+            r#"CREATE TABLE IF NOT EXISTS external_packs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                license TEXT NOT NULL,
+                attribution TEXT NOT NULL,
+                release_tag TEXT,
+                imported_at TEXT NOT NULL,
+                entries INTEGER NOT NULL DEFAULT 0,
+                namespaces INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS external_entries (
+                namespace TEXT NOT NULL,
+                key TEXT NOT NULL,
+                source_lang TEXT NOT NULL,
+                target TEXT NOT NULL,
+                source_text TEXT NOT NULL DEFAULT '',
+                pack_id TEXT NOT NULL,
+                pack_name TEXT NOT NULL,
+                PRIMARY KEY(namespace, key, source_lang)
+             );
+             CREATE INDEX IF NOT EXISTS idx_external_lookup
+                ON external_entries(namespace, key, source_lang);"#,
         )?;
         Ok(())
     }
@@ -277,6 +304,148 @@ impl Database {
             approved: approved as usize,
             categories,
         })
+    }
+
+    /// 用新的导入结果替换同一来源资源包，并写入语言条目索引。
+    pub fn replace_external_pack(
+        &mut self,
+        source: &ExternalPackSource,
+        entries: &[ExternalEntry],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM external_entries WHERE pack_id = ?1",
+            params![&source.id],
+        )?;
+        tx.execute(
+            "INSERT INTO external_packs(id, name, path, kind, license, attribution, release_tag, imported_at, entries, namespaces)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                path = excluded.path,
+                kind = excluded.kind,
+                license = excluded.license,
+                attribution = excluded.attribution,
+                release_tag = excluded.release_tag,
+                imported_at = excluded.imported_at,
+                entries = excluded.entries,
+                namespaces = excluded.namespaces",
+            params![
+                &source.id,
+                &source.name,
+                &source.path,
+                &source.kind,
+                &source.license,
+                &source.attribution,
+                &source.release_tag,
+                &source.imported_at,
+                source.entries as i64,
+                source.namespaces as i64
+            ],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO external_entries(namespace, key, source_lang, target, source_text, pack_id, pack_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(namespace, key, source_lang) DO UPDATE SET
+                    target = excluded.target,
+                    source_text = excluded.source_text,
+                    pack_id = excluded.pack_id,
+                    pack_name = excluded.pack_name",
+            )?;
+            for entry in entries {
+                if entry.namespace.trim().is_empty()
+                    || entry.key.trim().is_empty()
+                    || entry.target.trim().is_empty()
+                {
+                    continue;
+                }
+                stmt.execute(params![
+                    entry.namespace.trim(),
+                    entry.key.trim(),
+                    entry.source_lang.trim().to_ascii_lowercase(),
+                    entry.target.trim(),
+                    entry.source_text.trim(),
+                    &entry.pack_id,
+                    &entry.pack_name
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_external_packs(&self) -> Result<Vec<ExternalPackSource>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, path, kind, license, attribution, release_tag, imported_at, entries, namespaces
+             FROM external_packs ORDER BY imported_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ExternalPackSource {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                path: row.get(2)?,
+                kind: row.get(3)?,
+                license: row.get(4)?,
+                attribution: row.get(5)?,
+                release_tag: row.get(6)?,
+                imported_at: row.get(7)?,
+                entries: row.get::<_, i64>(8)? as usize,
+                namespaces: row.get::<_, i64>(9)? as usize,
+            })
+        })?;
+        let mut packs = Vec::new();
+        for row in rows {
+            packs.push(row?);
+        }
+        Ok(packs)
+    }
+
+    pub fn external_pack_summary(&self) -> Result<ExternalPackSummary> {
+        let entry_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM external_entries", [], |r| r.get(0))?;
+        let namespace_count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT namespace) FROM external_entries",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(ExternalPackSummary {
+            entry_count: entry_count as usize,
+            namespace_count: namespace_count as usize,
+            packs: self.list_external_packs()?,
+        })
+    }
+
+    pub fn external_entries_for_reuse(&self, source_lang: &str) -> Result<Vec<ExternalEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT namespace, key, source_lang, target, source_text, pack_id, pack_name
+             FROM external_entries WHERE lower(source_lang) = lower(?1)",
+        )?;
+        let rows = stmt.query_map(params![source_lang], |row| {
+            Ok(ExternalEntry {
+                namespace: row.get(0)?,
+                key: row.get(1)?,
+                source_lang: row.get(2)?,
+                target: row.get(3)?,
+                source_text: row.get(4)?,
+                pack_id: row.get(5)?,
+                pack_name: row.get(6)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    pub fn clear_external_packs(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM external_entries", [])?;
+        tx.execute("DELETE FROM external_packs", [])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn record_review(

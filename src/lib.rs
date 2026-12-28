@@ -2,6 +2,7 @@ pub mod ai;
 pub mod csv_import;
 pub mod db;
 pub mod exporter;
+pub mod external_pack;
 pub mod model;
 pub mod prompts;
 pub mod scanner;

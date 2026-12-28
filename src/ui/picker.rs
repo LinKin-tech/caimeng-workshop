@@ -9,6 +9,7 @@ pub enum PickerMode {
     ScanRoot,
     CsvFile,
     SkillFile,
+    ExternalPack,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +107,7 @@ impl PathPicker {
             PickerMode::ScanRoot => true,
             PickerMode::CsvFile => matches!(ext.as_str(), "csv" | "tsv"),
             PickerMode::SkillFile => matches!(ext.as_str(), "md" | "txt" | "skill" | "json"),
+            PickerMode::ExternalPack => matches!(ext.as_str(), "zip"),
         }
     }
 
@@ -147,6 +149,7 @@ impl PathPicker {
             PickerMode::ScanRoot => "选择整合包、游戏目录或待扫描文件",
             PickerMode::CsvFile => "导入 CSV 术语表",
             PickerMode::SkillFile => "导入 AI Skill 文件",
+            PickerMode::ExternalPack => "导入外部汉化资源包（ZIP 或已解压目录）",
         }
     }
 
@@ -322,7 +325,7 @@ impl PathPicker {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.mode == PickerMode::ScanRoot {
+                        if matches!(self.mode, PickerMode::ScanRoot | PickerMode::ExternalPack) {
                             if primary_button(ui, t, "选择当前文件夹", true).clicked() {
                                 result = PickerResult::Selected(self.current_dir.clone());
                             }
@@ -337,10 +340,10 @@ impl PathPicker {
                                 result = PickerResult::Selected(file.clone());
                             }
                         } else if self.mode != PickerMode::ScanRoot {
-                            let label = if self.mode == PickerMode::CsvFile {
-                                "请选择 .csv / .tsv 文件"
-                            } else {
-                                "请选择 .md / .txt / .skill / .json 文件"
+                            let label = match self.mode {
+                                PickerMode::CsvFile => "请选择 .csv / .tsv 文件",
+                                PickerMode::ExternalPack => "请选择 .zip 资源包，或选择当前文件夹",
+                                _ => "请选择 .md / .txt / .skill / .json 文件",
                             };
                             let _ = primary_button(ui, t, label, false);
                         }

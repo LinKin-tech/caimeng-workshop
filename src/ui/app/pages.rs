@@ -4,6 +4,9 @@ use super::{
 use crate::ai;
 use crate::csv_import;
 use crate::exporter;
+use crate::external_pack::{
+    CfpaAsset, CFPA_ATTRIBUTION, CFPA_LICENSE, CFPA_LICENSE_URL, CFPA_REPO_URL, LOCAL_ATTRIBUTION,
+};
 use crate::model::{
     ApiProtocol, ContentKind, GlossaryEntry, NewGlossaryEntry, ProviderConfig, ProviderKind, Skill,
     ToastKind, TranslationStatus, TranslationUnit, APP_NAME, APP_TAGLINE, APP_VERSION, MC_VERSIONS,
@@ -651,6 +654,7 @@ impl WorkshopApp {
                         for status in [
                             TranslationStatus::Pending,
                             TranslationStatus::GlossaryReused,
+                            TranslationStatus::ExternalReused,
                             TranslationStatus::AiDraft,
                             TranslationStatus::Edited,
                             TranslationStatus::Approved,
@@ -1173,6 +1177,7 @@ impl WorkshopApp {
                     }
                     Err(err) => self.toast(format!("技能导入失败：{err:#}"), ToastKind::Error),
                 },
+                PickerMode::ExternalPack => self.start_external_import(path),
             },
         }
     }
@@ -1629,6 +1634,8 @@ impl WorkshopApp {
         self.modal_glossary_editor(ctx);
         self.modal_csv_preview(ctx);
         self.modal_glossary_delete(ctx);
+        self.modal_cfpa_release(ctx);
+        self.modal_external_clear(ctx);
         self.modal_writeback_plan(ctx);
         self.modal_writeback_report(ctx);
         self.modal_export_report(ctx);
@@ -1984,6 +1991,161 @@ impl WorkshopApp {
         }
     }
 
+    fn modal_cfpa_release(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.cfpa_release.clone() else {
+            return;
+        };
+        let t = self.theme;
+        let p = t.p();
+        let mut open = true;
+        let mut close_requested = false;
+        let mut download: Option<CfpaAsset> = None;
+        egui::Window::new("从 CFPA 获取开源汉化资源包")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(640.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "已获取最新 Release：{}（{}）",
+                        release.name, release.tag
+                    ))
+                    .size(13.5)
+                    .strong()
+                    .color(p.text),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, &t, &release.tag, p.secondary);
+                    if !release.published_at.is_empty() {
+                        pill(ui, &t, &release.published_at, p.text_muted);
+                    }
+                    ui.hyperlink_to("在 GitHub 查看 Release", release.html_url.as_str());
+                });
+                ui.add_space(8.0);
+                field_label(ui, &t, "选择适配 Minecraft 版本 / 加载器的资源包");
+                let selected_text = self
+                    .cfpa_selected_asset
+                    .clone()
+                    .unwrap_or_else(|| "请选择资源包".to_string());
+                ComboBox::from_id_salt("cfpa_asset_combo")
+                    .width(ui.available_width().min(590.0))
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        for asset in &release.assets {
+                            let selected =
+                                self.cfpa_selected_asset.as_deref() == Some(asset.name.as_str());
+                            let label = format!(
+                                "{} · {}",
+                                asset.name,
+                                cfpa_human_size(asset.size)
+                            );
+                            if ui.selectable_label(selected, label).clicked() {
+                                self.cfpa_selected_asset = Some(asset.name.clone());
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "当前语言设置：{} → {}。导入后按“命名空间 + 语言键”自动匹配，原文校验一致才复用，命中内容不会提交给 AI。",
+                        self.settings.source_lang, self.settings.target_lang
+                    ))
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+                inset_card(ui, &t, |ui| {
+                    ui.label(
+                        RichText::new(CFPA_ATTRIBUTION)
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.hyperlink_to("CFPAOrg/Minecraft-Mod-Language-Package", CFPA_REPO_URL);
+                        ui.label(RichText::new(format!("· {CFPA_LICENSE}")).color(p.secondary));
+                        ui.hyperlink_to("许可说明", CFPA_LICENSE_URL);
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, &t, "取消", true).clicked() {
+                        close_requested = true;
+                    }
+                    let selected_asset = self.cfpa_selected_asset.as_ref().and_then(|name| {
+                        release.assets.iter().find(|asset| &asset.name == name).cloned()
+                    });
+                    if primary_button(ui, &t, "下载并导入", selected_asset.is_some()).clicked() {
+                        download = selected_asset;
+                    }
+                });
+            });
+        if let Some(asset) = download {
+            self.start_cfpa_download(&release, &asset);
+            return;
+        }
+        if !open || close_requested {
+            self.cfpa_release = None;
+            self.cfpa_selected_asset = None;
+        }
+    }
+
+    fn modal_external_clear(&mut self, ctx: &egui::Context) {
+        if !self.external_clear_confirm {
+            return;
+        }
+        let t = self.theme;
+        let p = t.p();
+        let mut open = true;
+        let mut close_requested = false;
+        let mut confirm = false;
+        egui::Window::new("清除外部汉化索引")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(500.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "确定要清除程序 SQLite 中已导入的全部外部汉化资源包索引吗？",
+                    )
+                    .size(13.5)
+                    .color(p.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "只会清除外部索引，不会删除已下载的 zip 文件，也不会改动当前扫描结果中已经复用的译文。之后可以重新导入或再次获取 CFPA 资源包。",
+                    )
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, &t, "取消", true).clicked() {
+                        close_requested = true;
+                    }
+                    if danger_button(ui, &t, "确认清除", true).clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if confirm {
+            match self.db.clear_external_packs() {
+                Ok(()) => {
+                    self.external_clear_confirm = false;
+                    self.refresh_external_summary();
+                    self.toast("已清除外部汉化索引", ToastKind::Info);
+                }
+                Err(err) => self.toast(format!("清除外部索引失败：{err:#}"), ToastKind::Error),
+            }
+        } else if !open || close_requested {
+            self.external_clear_confirm = false;
+        }
+    }
+
     fn modal_writeback_plan(&mut self, ctx: &egui::Context) {
         let Some(plan) = self.pending_writeback.take() else {
             return;
@@ -2296,9 +2458,6 @@ impl WorkshopApp {
                             "按领域归类",
                             p.secondary,
                         );
-                        for (category, count) in stats.categories.iter().take(4) {
-                            pill(ui, &t, &format!("{category} · {count}"), p.text_muted);
-                        }
                     });
                 });
 
@@ -2325,6 +2484,38 @@ impl WorkshopApp {
                         if secondary_button(ui, &t, "刷新", true).clicked() {
                             self.glossary_dirty = true;
                         }
+                        ui.label(RichText::new("分类").size(12.5).color(p.text_muted));
+                        let selected_category = self
+                            .glossary_category
+                            .clone()
+                            .unwrap_or_else(|| "全部分类".to_string());
+                        ComboBox::from_id_salt("glossary_category_combo")
+                            .width(188.0)
+                            .height(360.0)
+                            .selected_text(selected_category)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.glossary_category.is_none(),
+                                        format!("全部分类 · {}", stats.total),
+                                    )
+                                    .clicked()
+                                {
+                                    self.glossary_category = None;
+                                    self.glossary_dirty = true;
+                                }
+                                for (category, count) in &stats.categories {
+                                    let selected = self.glossary_category.as_deref()
+                                        == Some(category.as_str());
+                                    if ui
+                                        .selectable_label(selected, format!("{category} · {count}"))
+                                        .clicked()
+                                    {
+                                        self.glossary_category = Some(category.clone());
+                                        self.glossary_dirty = true;
+                                    }
+                                }
+                            });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if primary_button(ui, &t, "＋ 新增术语", true).clicked() {
                                 self.glossary_editor = Some(GlossaryEditor::new());
@@ -2348,6 +2539,185 @@ impl WorkshopApp {
                 });
 
                 ui.add_space(10.0);
+                {
+                    let ext_entry_count = self.external_summary.entry_count;
+                    let ext_namespace_count = self.external_summary.namespace_count;
+                    let ext_packs: Vec<_> = self.external_summary.packs.clone();
+                    let busy = self.external_busy || self.cfpa_fetching;
+                    let cfpa_fetching = self.cfpa_fetching;
+                    let cfpa_error = self.cfpa_error.clone();
+                    widgets::card(ui, &t, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("外部汉化资源包复用")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                pill(
+                                    ui,
+                                    &t,
+                                    &format!("外部索引 · {ext_entry_count} 条"),
+                                    p.secondary,
+                                );
+                            });
+                        });
+                        ui.add_space(1.0);
+                        ui.label(
+                            RichText::new(
+                                "导入开源汉化资源包（如 CFPA 的 Minecraft 模组汉化万用包）或已解压目录；扫描时按「命名空间 + 语言键」直接复用命中译文，命中内容不会提交给 AI。",
+                            )
+                            .size(12.5)
+                            .color(p.text_muted),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            stat_tile(
+                                ui,
+                                &t,
+                                "外部译文",
+                                &ext_entry_count.to_string(),
+                                "命中即复用",
+                                p.accent,
+                            );
+                            stat_tile(
+                                ui,
+                                &t,
+                                "覆盖命名空间",
+                                &ext_namespace_count.to_string(),
+                                "模组 / 资源包",
+                                p.secondary,
+                            );
+                            stat_tile(
+                                ui,
+                                &t,
+                                "已导入资源包",
+                                &ext_packs.len().to_string(),
+                                "保存在 SQLite",
+                                p.success,
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if soft_button(ui, &t, "导入本地资源包 / 目录", !busy).clicked() {
+                                self.picker =
+                                    Some(super::PathPicker::new(PickerMode::ExternalPack, ""));
+                            }
+                            if secondary_button(ui, &t, "从 CFPA 获取最新资源包…", !busy).clicked()
+                            {
+                                self.start_cfpa_fetch();
+                            }
+                            if danger_button(
+                                ui,
+                                &t,
+                                "清除外部索引",
+                                !busy && ext_entry_count > 0,
+                            )
+                            .clicked()
+                            {
+                                self.external_clear_confirm = true;
+                            }
+                            if busy {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(if cfpa_fetching {
+                                        "正在获取 CFPA 最新 Release…"
+                                    } else {
+                                        "正在导入外部汉化资源包…"
+                                    })
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                                );
+                            }
+                        });
+                        if let Some(err) = &cfpa_error {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("获取 CFPA Release 失败：{err}"))
+                                    .size(11.5)
+                                    .color(p.danger),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        if ext_packs.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "尚未导入外部资源包。可点击上方按钮导入本地 ZIP / 已解压目录，或直接从 CFPA 最新 Release 下载；导入后对当前扫描结果立即生效。",
+                                )
+                                .size(11.5)
+                                .color(p.text_faint),
+                            );
+                        } else {
+                            for pack in &ext_packs {
+                                inset_card(ui, &t, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(&pack.name)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.text),
+                                        );
+                                        pill(ui, &t, &pack.kind, p.secondary);
+                                        if let Some(tag) = &pack.release_tag {
+                                            if !tag.trim().is_empty() {
+                                                pill(ui, &t, tag, p.accent);
+                                            }
+                                        }
+                                        pill(ui, &t, &pack.license, p.success);
+                                    });
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} 条译文 · {} 个命名空间 · 导入于 {}",
+                                            pack.entries, pack.namespaces, pack.imported_at
+                                        ))
+                                        .size(11.0)
+                                        .color(p.text_faint),
+                                    );
+                                    if !pack.attribution.trim().is_empty() {
+                                        ui.label(
+                                            RichText::new(truncate_chars(&pack.attribution, 140))
+                                                .size(10.5)
+                                                .color(p.text_faint),
+                                        );
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        inset_card(ui, &t, |ui| {
+                            ui.label(
+                                RichText::new("开源致谢")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(CFPA_ATTRIBUTION)
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.hyperlink_to(
+                                    "CFPAOrg/Minecraft-Mod-Language-Package",
+                                    CFPA_REPO_URL,
+                                );
+                                pill(ui, &t, CFPA_LICENSE, p.secondary);
+                                ui.hyperlink_to("查看许可说明", CFPA_LICENSE_URL);
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(LOCAL_ATTRIBUTION)
+                                    .size(11.0)
+                                    .color(p.text_faint),
+                            );
+                        });
+                    });
+                }
+
+                ui.add_space(10.0);
                 let entries = self.glossary.clone();
                 if entries.is_empty() {
                     widgets::card(ui, &t, |ui| {
@@ -2368,6 +2738,9 @@ impl WorkshopApp {
                             .size(12.0)
                             .color(p.text_muted),
                     );
+                    if let Some(category) = &self.glossary_category {
+                        pill(ui, &t, &format!("分类：{category}"), p.secondary);
+                    }
                     ui.label(
                         RichText::new("· 已批准的术语会在扫描结束与开始翻译前自动复用")
                             .size(11.5)
@@ -3946,6 +4319,7 @@ impl WorkshopApp {
                         pill(ui, &t, "Rust + eframe", p.accent);
                         pill(ui, &t, "SQLite 本地术语库", p.secondary);
                         pill(ui, &t, "云端 / 本地多平台 AI", p.success);
+                        pill(ui, &t, "外部汉化资源包复用", p.accent_hover);
                         pill(ui, &t, "Minecraft 1.12.2 → 最新版本", p.warning);
                         pill(ui, &t, &format!("{} 套原创主题", THEMES.len()), p.danger);
                     });
@@ -3985,6 +4359,10 @@ impl WorkshopApp {
                             (
                                 "术语与 Skills",
                                 "翻译前直接复用已批准术语；支持 CSV 术语表导入、审核入库与自定义 / 内置 Skills。",
+                            ),
+                            (
+                                "外部汉化复用",
+                                "导入 CFPA 等开源汉化资源包，按命名空间 + 键复用已有译文，命中内容不提交 AI；导出时附带署名与许可。",
                             ),
                         ] {
                             ui.allocate_ui_with_layout(
@@ -4059,6 +4437,13 @@ impl WorkshopApp {
                         .size(11.5)
                         .color(p.text_muted),
                     );
+                    ui.label(
+                        RichText::new(
+                            "· 导入的外部汉化资源包索引保存在 SQLite 的 external_packs / external_entries 表；从 CFPA 下载的资源包 zip 存放在 caimeng_data/external_packs。",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
                 });
 
                 ui.add_space(10.0);
@@ -4070,19 +4455,83 @@ impl WorkshopApp {
                                 .strong()
                                 .color(p.text),
                         );
-                        pill(ui, &t, "等待授权", p.warning);
+                        pill(ui, &t, "GitHub 托管", p.success);
                     });
                     ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("源码与版本记录：")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.hyperlink_to(
+                            "LinKin-tech/caimeng-workshop",
+                            "https://github.com/LinKin-tech/caimeng-workshop",
+                        );
+                    });
                     ui.label(
                         RichText::new(
-                            "当前版本不包含任何远程仓库操作。源码将在获得你的明确授权后推送到 GitHub，方便后续维护。",
+                            "程序本身不包含任何远程仓库操作；源码已按授权托管在 GitHub 私有仓库，方便后续版本迭代与维护。",
                         )
                         .size(12.0)
                         .color(p.text_muted),
                     );
                 });
+
+                ui.add_space(10.0);
+                widgets::card(ui, &t, |ui| {
+                    section_header(
+                        ui,
+                        &t,
+                        "开源致谢与许可",
+                        "外部汉化复用能力离不开开源社区长期的无私奉献。",
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(CFPA_ATTRIBUTION)
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.hyperlink_to(
+                            "CFPAOrg/Minecraft-Mod-Language-Package",
+                            CFPA_REPO_URL,
+                        );
+                        pill(ui, &t, CFPA_LICENSE, p.secondary);
+                        ui.hyperlink_to("查看许可全文", CFPA_LICENSE_URL);
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(LOCAL_ATTRIBUTION)
+                            .size(11.5)
+                            .color(p.text_faint),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "· 导出的资源包若包含外部复用译文，zip 内会附带 CREDITS.txt，caimeng_manifest.json 也会记录署名与许可信息；复用内容不提交给 AI，且不会覆盖已有译文。",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                });
                 ui.add_space(8.0);
             });
+    }
+}
+
+fn cfpa_human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 

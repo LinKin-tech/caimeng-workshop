@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const APP_NAME: &str = "彩梦汉化工坊";
-pub const APP_VERSION: &str = "v1.1";
+pub const APP_VERSION: &str = "v1.2";
 pub const APP_TAGLINE: &str = "Minecraft 整合包汉化工作台";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -96,6 +96,7 @@ impl ContentKind {
 pub enum TranslationStatus {
     Pending,
     GlossaryReused,
+    ExternalReused,
     AiDraft,
     Edited,
     Approved,
@@ -107,6 +108,7 @@ impl TranslationStatus {
         match self {
             TranslationStatus::Pending => "待翻译",
             TranslationStatus::GlossaryReused => "术语复用",
+            TranslationStatus::ExternalReused => "外部复用",
             TranslationStatus::AiDraft => "AI 草稿",
             TranslationStatus::Edited => "已修改",
             TranslationStatus::Approved => "已审核",
